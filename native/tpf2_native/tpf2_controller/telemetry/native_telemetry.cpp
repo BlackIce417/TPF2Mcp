@@ -3,6 +3,7 @@
 #include "../../shared/native_telemetry_bridge.h"
 #include "../../shared/train_telemetry_protocol.h"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -164,7 +165,7 @@ Types types(void* engine) {
     auto image = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     auto fn = reinterpret_cast<Fn>(image + 0xD0A40);
     auto get = [&](uintptr_t rva) { const void* type = reinterpret_cast<void*>(image + rva); return fn(static_cast<char*>(engine) + 72, &type); };
-    return {get(0x41D6D40), get(0x41D6E80), get(0x41D4860), get(0x41D48C8), get(0x41D7138), get(0x41D4A48), get(0x41D4BE0)};
+    return {get(0x41D6D40), get(0x41D6E80), get(0x41D4860), get(0x41D48C8), -1 /* passenger instances are not sampled */, get(0x41D4A48), get(0x41D4BE0)};
 }
 std::unordered_map<uint32_t, void*> hash_values(Memory& m, void* base, size_t maximum) {
     std::unordered_map<uint32_t, void*> out;
@@ -202,10 +203,6 @@ bool bounds(Memory& m, void* engine, uint32_t id, const Types& t, Bounds& out) {
         out.min.x <= out.max.x && out.min.y <= out.max.y && out.min.z <= out.max.z;
 }
 Vec3f center(Bounds b) { return {(b.min.x+b.max.x)*.5f, (b.min.y+b.max.y)*.5f, (b.min.z+b.max.z)*.5f}; }
-int allocated(int total, int offset, int capacity) {
-    if (offset < 0 || capacity < 0 || total < 0) throw "INVALID_CARGO_COUNT";
-    return static_cast<int>((std::min)(int64_t(capacity), (std::max)(int64_t(0), int64_t(total) - offset)));
-}
 void prefix(Json& j, const Tpf2NativeTelemetryContext& c, const char* section, const char* kind) {
     j.raw("{\"schema_version\":1,\"collector_revision\":\"native-v1\",\"source_status\":\"ENGINE_OBSERVED_DYNAMIC\",\"write_command_sent\":false,\"section\":").string(section)
         .raw(",\"probe_kind\":").string(kind).raw(",\"session_id\":").string(c.session).raw(",\"generated_at\":").integer(std::time(nullptr))
@@ -246,7 +243,6 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     auto cargo_system = load<void*>(system, 184);
     if (!m.readable(cargo_system, 216)) throw "INVALID_CARGO_SYSTEM";
     auto counts = hash_values(m, static_cast<char*>(cargo_system) + 152, 100000);
-    auto sets = hash_values(m, static_cast<char*>(cargo_system) + 24, 100000);
     std::vector<char> frame(seed.begin(), seed.begin() + load<TrainTelemetryFrameHeader>(seed.data()).total_size);
     auto h = load<TrainTelemetryFrameHeader>(frame.data());
     frame.resize(h.passenger_loads_offset);
@@ -308,45 +304,11 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         if (counts_it != counts.end()) total_counts = load<Vector>(counts_it->second);
         size_t count_types = m.vector_size(total_counts, 4, 256);
         auto count = [&](size_t cargo) { return cargo < count_types ? load<int>(reinterpret_cast<void*>(total_counts.begin + 4 * cargo)) : 0; };
-        // Actual passenger carriage assignment; do not mistake cargo-model
-        // fill offsets for the seats occupied by individual passengers.
-        std::vector<uint32_t> passengers(part_count, 0);
-        bool assignment_complete = true;
-        auto set_it = sets.find(id);
-        if (set_it != sets.end()) {
-            auto categories = load<Vector>(set_it->second);
-            if (m.vector_size(categories, 64, 256)) {
-                auto passenger_set = reinterpret_cast<void*>(categories.begin);
-                auto head = load<void*>(passenger_set, 8); size_t size = load<size_t>(passenger_set, 16);
-                if (size > 100000 || !m.readable(head, 16)) throw "INVALID_PASSENGER_SET";
-                auto node = load<void*>(head);
-                for (size_t i = 0; i < size; ++i) {
-                    if (node == head || !m.readable(node, 20)) throw "INVALID_PASSENGER_NODE";
-                    auto at = m.component(engine, load<uint32_t>(node, 16), ty.person, 12);
-                    if (at) {
-                        int part = load<int>(at, 4);
-                        if (load<uint32_t>(at) != id || part < 0 || size_t(part) >= part_count) assignment_complete = false;
-                        else ++passengers[part];
-                    } else { assignment_complete = false; ++quality.missing_seat_entities; }
-                    node = load<void*>(node);
-                }
-                if (node != head) throw "INVALID_PASSENGER_SET_LENGTH";
-            }
-        }
-        uint64_t seated = 0;
-        for (auto n : passengers) seated += n;
-        if (count(0) < 0) throw "INVALID_PASSENGER_COUNT";
-        assignment_complete = assignment_complete && seated == static_cast<uint64_t>(count(0));
-        if (!assignment_complete) {
-            if (!quality.unverified_passenger_trains) {
-                quality.first_vehicle = id; quality.first_expected = count(0); quality.first_assigned = static_cast<uint32_t>(seated);
-            }
-            ++quality.unverified_passenger_trains;
-            // The seat component may be absent (e.g. visual/unseated persons).
-            // Keep authoritative whole-train counts. Unknown carriage counts
-            // retain the old v1 representation: zero with verification cleared.
-            std::fill(passengers.begin(), passengers.end(), 0);
-        }
+        // Cargo system counts are authoritative for the whole train. Do not
+        // traverse passenger entities or distribute cargo using visual offsets.
+        for (size_t cargo = 0; cargo < count_types; ++cargo)
+            if (count(cargo) < 0) throw "INVALID_CARGO_COUNT";
+        std::array<uint32_t, 256> capacities{};
         if (trains_seen++) footprints.raw(",");
         footprints.raw("{\"entity_id\":").integer(id).raw(",\"brake_decel_mps2\":").number(brake)
             .raw(",\"route_window\":{\"current_index\":");
@@ -366,7 +328,7 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         footprints.raw("},\"train_envelope\":{\"source_status\":\"ENGINE_TRAIN_COMPONENT\",\"expected_parts\":").integer(part_count)
             .raw(",\"reservation_fields\":{\"value_type\":\"userdata\",\"reservedFrom\":{\"type\":\"number\",\"value\":").integer(load<int>(train, 24))
             .raw("},\"reservedTo\":{\"type\":\"number\",\"value\":").integer(load<int>(train, 28)).raw("}},\"parts\":[");
-        bool complete = true, cargo_complete = true;
+        bool complete = true;
         t.line_entity_id = load<uint32_t>(tv, 160); t.state = load<uint32_t>(tv, 144);
         t.current_speed_mps = speed; t.acceleration_mps2 = accel; t.brake_deceleration_mps2 = brake;
         auto previous = motion.find(id);
@@ -380,6 +342,7 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         t.path_edge_index = index < 0 ? 0 : index; t.path_edge_count = static_cast<uint32_t>(edge_count);
         t.sample_sequence = h.sample_sequence; t.sample_time_us = h.sample_time_us;
         t.flags &= ~(TrainCargoComplete | TrainPartsComplete | TrainReversible | TrainPassenger | TrainFreight | TrainMixedLoad);
+        t.flags |= TrainLoadTotalsOnly;
         if (load<uint8_t>(tv, 136)) t.flags |= TrainReversible;
         t.passenger_count = count(0); t.freight_amount = 0; t.freight_weight_t = 0;
         t.passenger_capacity = t.freight_capacity = 0;
@@ -402,10 +365,12 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
             p.center = valid ? center(b) : Vec3f{unknown, unknown, unknown};
             p.world_aabb = valid ? Aabb3f{b.min,b.max} : Aabb3f{{unknown,unknown,unknown},{unknown,unknown,unknown}};
             p.sample_sequence = h.sample_sequence; p.sample_time_us = h.sample_time_us;
-            p.passenger_count = passengers[pi]; p.freight_amount = 0; p.freight_weight_t = 0;
+            // ABI v1 retains the fields, but their counts are unknown in this mode.
+            p.passenger_count = p.freight_amount = 0; p.freight_weight_t = unknown;
             p.passenger_capacity = p.freight_capacity = 0;
-            p.passenger_load_offset = static_cast<uint32_t>(passenger_entries.size());
-            p.freight_load_offset = static_cast<uint32_t>(freight_entries.size());
+            p.passenger_load_offset = p.freight_load_offset = 0;
+            p.passenger_load_count = p.passenger_compartment_count = 0;
+            p.freight_load_count = p.freight_compartment_count = 0;
             auto compartments = load<Vector>(reinterpret_cast<void*>(info_it->second.begin + pi * 24));
             size_t compartment_count = m.vector_size(compartments, 24, 256);
             for (size_t ci = 0; ci < compartment_count; ++ci) {
@@ -416,37 +381,36 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
                     int capacity = load<int>(entry);
                     if (capacity < 0) throw "INVALID_CARGO_CAPACITY";
                     if (!capacity) continue;
-                    if (cargo == 0) {
-                        passenger_entries.push_back({static_cast<uint16_t>(ci),0,0,static_cast<uint32_t>(capacity)});
-                        p.passenger_capacity += capacity;
-                    } else {
-                        auto weight = cargo_weights.find(static_cast<uint32_t>(cargo));
-                        float unit = weight == cargo_weights.end() ? unknown : weight->second;
-                        if (weight == cargo_weights.end()) request(c.epoch);
-                        auto amount = static_cast<uint32_t>(allocated(count(cargo),load<int>(entry,4),capacity));
-                        freight_entries.push_back({static_cast<uint32_t>(cargo),static_cast<uint16_t>(ci),0,amount,static_cast<uint32_t>(capacity),unit,amount*unit});
-                        p.freight_amount += amount; p.freight_capacity += capacity;
-                        p.freight_weight_t += amount * unit / 1000;
-                    }
+                    if (uint64_t(capacities[cargo]) + capacity > UINT32_MAX) throw "CARGO_CAPACITY_OVERFLOW";
+                    capacities[cargo] += static_cast<uint32_t>(capacity);
+                    auto& part_capacity = cargo == 0 ? p.passenger_capacity : p.freight_capacity;
+                    if (uint64_t(part_capacity) + capacity > UINT32_MAX) throw "CARGO_CAPACITY_OVERFLOW";
+                    part_capacity += static_cast<uint32_t>(capacity);
                 }
             }
-            size_t passenger_rows = passenger_entries.size() - p.passenger_load_offset;
-            size_t freight_rows = freight_entries.size() - p.freight_load_offset;
-            if (passenger_rows > UINT16_MAX || freight_rows > UINT16_MAX) throw "TOO_MANY_LOAD_ROWS";
-            p.passenger_load_count = p.passenger_compartment_count = static_cast<uint16_t>(passenger_rows);
-            p.freight_load_count = p.freight_compartment_count = static_cast<uint16_t>(freight_rows);
-            if (passenger_rows == 1) passenger_entries[p.passenger_load_offset].passenger_count = p.passenger_count;
-            if (passenger_rows <= 1 && (assignment_complete || !p.passenger_capacity)) p.flags |= PartCargoVerified;
-            else cargo_complete = false;
-            t.passenger_capacity += p.passenger_capacity; t.freight_capacity += p.freight_capacity;
-            t.freight_amount += p.freight_amount; t.freight_weight_t += p.freight_weight_t;
             if (pi) footprints.raw(","); footprints.raw("{\"entity_id\":").integer(part_id).raw(",\"position\":");
             if (valid) footprints.vec(p.center).raw(",\"bounds\":{\"min\":").vec(b.min).raw(",\"max\":").vec(b.max).raw("}");
             else footprints.raw("null,\"bounds\":null");
             footprints.raw("}"); store(frame.data(), po, p);
         }
         if (complete) t.flags |= TrainPartsComplete;
-        if (cargo_complete) t.flags |= TrainCargoComplete;
+        t.passenger_capacity = capacities[0];
+        for (size_t cargo = 1; cargo < capacities.size(); ++cargo) {
+            const auto amount = static_cast<uint32_t>(count(cargo));
+            const auto capacity = capacities[cargo];
+            if (!amount && !capacity) continue;
+            if (uint64_t(t.freight_amount) + amount > UINT32_MAX ||
+                uint64_t(t.freight_capacity) + capacity > UINT32_MAX) throw "CARGO_TOTAL_OVERFLOW";
+            auto weight = cargo_weights.find(static_cast<uint32_t>(cargo));
+            float unit = weight == cargo_weights.end() ? unknown : weight->second;
+            if (weight == cargo_weights.end()) request(c.epoch);
+            // One summary per cargo type, not a compartment assignment.
+            freight_entries.push_back({static_cast<uint32_t>(cargo), UINT16_MAX, UINT16_MAX,
+                amount, capacity, unit, amount ? amount * unit : 0.0f});
+            t.freight_amount += amount; t.freight_capacity += capacity;
+            if (amount) t.freight_weight_t += amount * unit / 1000;
+        }
+        t.flags |= TrainCargoComplete; // Whole-train quantities; part verification stays clear.
         if (t.passenger_capacity) t.flags |= TrainPassenger;
         if (t.freight_capacity) t.flags |= TrainFreight;
         if (t.passenger_capacity && t.freight_capacity) t.flags |= TrainMixedLoad;
@@ -527,6 +491,8 @@ void sample(void* system, void* engine) {
         .raw(",\"first_unverified_vehicle\":").integer(quality.first_vehicle)
         .raw(",\"first_expected_passengers\":").integer(quality.first_expected)
         .raw(",\"first_assigned_passengers\":").integer(quality.first_assigned)
+        .raw(",\"load_scope\":\"TRAIN_TOTALS\",\"part_loads_sampled\":false")
+        .raw(",\"collector_revision\":\"native-v2-train-load-totals\"")
         .raw(",\"status\":").string(error ? error : "OK").raw("}");
     publish(c.epoch, "native-telemetry-performance.json", status.text.data(), status.text.size());
 }

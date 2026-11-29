@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from tpf2_mcp.transport.loader_telemetry import (
     TrainTelemetryFrame,
+    TrainFlags,
     read_train_footprints,
     read_train_frame,
     read_train_identities,
@@ -160,9 +161,9 @@ class TrainControlService:
                 "flags": int(part.flags),
                 "length_m": _finite(part.model_length_m),
                 "technical_max_speed_kmh": _kmh(part.technical_max_speed_mps),
-                "passengers": int(part.passenger_count),
+                "passengers": None if train.flags & TrainFlags.LOAD_TOTALS_ONLY else int(part.passenger_count),
                 "passenger_capacity": int(part.passenger_capacity),
-                "freight": int(part.freight_amount),
+                "freight": None if train.flags & TrainFlags.LOAD_TOTALS_ONLY else int(part.freight_amount),
                 "freight_capacity": int(part.freight_capacity),
                 "center": _vec3(part.center),
             } for part in parts]

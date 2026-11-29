@@ -37,6 +37,7 @@ class TrainFlags(IntFlag):
     PARTS_COMPLETE = 1 << 16
     CARGO_COMPLETE = 1 << 17
     EDGE_MAPPING_COMPLETE = 1 << 18
+    LOAD_TOTALS_ONLY = 1 << 19
 
 
 class Vec3f(ctypes.LittleEndianStructure):

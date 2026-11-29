@@ -30,6 +30,7 @@ enum TrainFlags : std::uint32_t {
     TrainPartsComplete = 1u << 16,
     TrainCargoComplete = 1u << 17,
     TrainEdgeMappingComplete = 1u << 18,
+    TrainLoadTotalsOnly = 1u << 19, // Part load counts unavailable; train totals are authoritative.
 };
 
 #pragma pack(push, 1)
