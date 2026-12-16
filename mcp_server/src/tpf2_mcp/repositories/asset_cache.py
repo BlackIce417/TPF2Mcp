@@ -12,6 +12,7 @@ CHANNELS = frozenset({
 })
 _lock = threading.Lock()
 _started = datetime.now().astimezone().strftime('%Y%m%d-%H%M%S-%f')
+_persisted_tokens: dict[tuple[Path, str], tuple[object, Path]] = {}
 
 
 def cache_root() -> Path:
@@ -32,13 +33,19 @@ def _atomic_json(path: Path, value: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def persist_asset(key: str, value: dict, *, root: Path | None = None) -> Path | None:
+def persist_asset(key: str, value: dict, *, root: Path | None = None,
+                  version_token: object = None) -> Path | None:
     """Archive changed content. Separate channel reads are NOT a coherent batch."""
     if key not in CHANNELS:
         return None
+    root = cache_root() if root is None else root
+    if version_token is not None:
+        with _lock:
+            cached = _persisted_tokens.get((root, key))
+            if cached is not None and cached[0] == version_token and cached[1].is_file():
+                return cached[1]
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(',', ':')).encode('utf-8')
     digest = hashlib.sha256(encoded).hexdigest()
-    root = cache_root() if root is None else root
     with _lock:
         directory = root / key.removesuffix('.json') / digest
         payload_path = directory / key
@@ -67,4 +74,6 @@ def persist_asset(key: str, value: dict, *, root: Path | None = None) -> Path | 
         current = {'sha256': digest, 'payload': str(payload_path.relative_to(root))}
         if not pointer.is_file() or json.loads(pointer.read_text(encoding='utf-8')) != current:
             _atomic_json(pointer, current)
+        if version_token is not None:
+            _persisted_tokens[(root, key)] = (version_token, payload_path)
     return payload_path

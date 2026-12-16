@@ -8,8 +8,12 @@ import time
 from typing import Any, Callable
 
 from tpf2_mcp.transport.loader_telemetry import (
+    CHANNEL_KEY,
+    IDENTITY_CHANNEL_KEY,
+    TRAIN_FOOTPRINT_CHANNEL_KEY,
     TrainTelemetryFrame,
     TrainFlags,
+    read_bus_channel_versions,
     read_train_footprints,
     read_train_frame,
     read_train_identities,
@@ -82,24 +86,42 @@ class TrainControlService:
         self._command_client_factory = command_client_factory
         self._clock = clock
         self._lock = threading.Lock()
+        self._snapshot_lock = threading.Lock()
         self._controls: dict[str, dict[str, Any]] = {}
+        self._world_repo = None
         if topology_reader is None:
             from tpf2_mcp.mcp.world_mcp import LoaderWorldRepository
-            topology_reader = LoaderWorldRepository().get_full_network_topology
+            self._world_repo = LoaderWorldRepository()
+            topology_reader = lambda: self._world_repo.get_full_network_topology(copy_result=False)
+        elif hasattr(getattr(topology_reader, '__self__', None), 'get_topology_bundle'):
+            self._world_repo = topology_reader.__self__
         self._topology_reader = topology_reader
         self._occupancy_index = None
+        self._default_readers = (
+            frame_reader is read_train_frame
+            and identity_reader is read_train_identities
+            and footprint_reader is read_train_footprints
+        )
+        self._identity_cache: tuple[Any, dict[int, Any]] | None = None
+        self._footprint_cache: tuple[Any, dict[int, dict], dict] | None = None
+        self._dispatch_snapshot_cache: tuple[tuple[Any, ...], dict[str, Any]] | None = None
 
     @staticmethod
     def _rule_id(command_id: str) -> int:
         value = int.from_bytes(hashlib.sha256(command_id.encode("utf-8")).digest()[:8], "little")
         return value or 1
 
-    def _read(self) -> tuple[TrainTelemetryFrame, dict[int, Any], dict[int, dict], dict]:
-        try:
-            frame = self._frame_reader()
-            identities = {int(row.entity_id): row for row in self._identity_reader()}
-        except (OSError, KeyError, ValueError, RuntimeError) as exc:
-            raise TrainControlError(f"TRAIN_TELEMETRY_UNAVAILABLE: {exc}") from exc
+    def _read_identities_cached(self, ver_token: Any) -> dict[int, Any]:
+        if ver_token is not None and self._identity_cache is not None and self._identity_cache[0] == ver_token:
+            return self._identity_cache[1]
+        identities = {int(row.entity_id): row for row in self._identity_reader()}
+        if ver_token is not None:
+            self._identity_cache = (ver_token, identities)
+        return identities
+
+    def _read_footprints_cached(self, ver_token: Any) -> tuple[dict[int, dict], dict]:
+        if ver_token is not None and self._footprint_cache is not None and self._footprint_cache[0] == ver_token:
+            return self._footprint_cache[1], self._footprint_cache[2]
         footprint_payload: dict = {}
         try:
             footprint_payload = self._footprint_reader()
@@ -110,6 +132,27 @@ class TrainControlService:
             for row in footprint_payload.get("vehicles", [])
             if isinstance(row, dict) and isinstance(row.get("entity_id"), int)
         }
+        if ver_token is not None and footprint_payload:
+            self._footprint_cache = (ver_token, footprints, footprint_payload)
+        return footprints, footprint_payload
+
+    def _read(self) -> tuple[TrainTelemetryFrame, dict[int, Any], dict[int, dict], dict]:
+        id_tok = fp_tok = None
+        if self._default_readers:
+            try:
+                vers = read_bus_channel_versions((IDENTITY_CHANNEL_KEY, TRAIN_FOOTPRINT_CHANNEL_KEY))
+                if IDENTITY_CHANNEL_KEY in vers:
+                    id_tok = vers[IDENTITY_CHANNEL_KEY].token
+                if TRAIN_FOOTPRINT_CHANNEL_KEY in vers:
+                    fp_tok = vers[TRAIN_FOOTPRINT_CHANNEL_KEY].token
+            except (OSError, KeyError, ValueError, RuntimeError):
+                pass
+        try:
+            frame = self._frame_reader()
+            identities = self._read_identities_cached(id_tok)
+        except (OSError, KeyError, ValueError, RuntimeError) as exc:
+            raise TrainControlError(f"TRAIN_TELEMETRY_UNAVAILABLE: {exc}") from exc
+        footprints, footprint_payload = self._read_footprints_cached(fp_tok)
         return frame, identities, footprints, footprint_payload
 
     @staticmethod
@@ -169,12 +212,23 @@ class TrainControlService:
             } for part in parts]
         return record
 
-    def snapshot(self, *, display_name: str | None = None, include_parts: bool = False) -> dict[str, Any]:
-        topology, topology_error = None, None
+    def _build_snapshot(
+        self,
+        *,
+        display_name: str | None = None,
+        include_parts: bool = False,
+        include_sections: bool = True,
+    ) -> dict[str, Any]:
+        topology, topology_error, prebuilt_index = None, None, None
         try:
             # Build static topology before sampling motion, so a cold graph
             # build cannot make the returned train frame several seconds old.
-            topology = self._topology_reader()
+            if self._world_repo is not None:
+                bundle = self._world_repo.get_topology_bundle()
+                topology = bundle.topology
+                prebuilt_index = bundle.occupancy_index
+            else:
+                topology = self._topology_reader()
         except (OSError, KeyError, ValueError, RuntimeError) as exc:
             topology_error = str(exc)
         frame, identities, footprints, footprint_payload = self._read()
@@ -199,12 +253,16 @@ class TrainControlService:
             if not topology.get('session_id') or topology['session_id'] != footprint_payload.get('session_id'):
                 raise RuntimeError('TOPOLOGY_SESSION_MISMATCH')
             topology_id = topology['topology_id']
-            from tpf2_mcp.algorithms.train_dispatch import OccupancyIndex
-            if self._occupancy_index is None or self._occupancy_index.topology_id != topology_id:
-                self._occupancy_index = OccupancyIndex(topology)
-            section_states, occupancy_complete = self._occupancy_index.overlay(
-                trains, sampled_at=observed_at, source_fresh=isinstance(age,(int,float)) and 0 <= age <= 3,
-                fleet_complete=display_name is None)
+            if prebuilt_index is not None and prebuilt_index.topology_id == topology_id:
+                occ_index = prebuilt_index
+            else:
+                from tpf2_mcp.algorithms.train_dispatch import OccupancyIndex
+                if self._occupancy_index is None or self._occupancy_index.topology_id != topology_id:
+                    self._occupancy_index = OccupancyIndex(topology)
+                occ_index = self._occupancy_index
+            section_states, occupancy_complete = occ_index.overlay(
+                trains, sampled_at=observed_at, source_fresh=isinstance(age, (int, float)) and 0 <= age <= 3,
+                fleet_complete=display_name is None, include_sections=include_sections)
         except (OSError, KeyError, ValueError, RuntimeError) as exc:
             topology_error = str(exc)
             topology_id = None
@@ -233,6 +291,50 @@ class TrainControlService:
             },
             "trains": trains,
         }
+
+    def snapshot(self, *, display_name: str | None = None, include_parts: bool = False,
+                 include_sections: bool = True) -> dict[str, Any]:
+        return self._build_snapshot(
+            display_name=display_name,
+            include_parts=include_parts,
+            include_sections=include_sections,
+        )
+
+    def snapshot_for_dispatch(self) -> dict[str, Any]:
+        """Shared read-only snapshot coalesced by telemetry frame version across all dispatchers."""
+        with self._snapshot_lock:
+            now = self._clock()
+            frame_tok = fp_tok = id_tok = None
+            if self._default_readers:
+                try:
+                    vers = read_bus_channel_versions((CHANNEL_KEY, TRAIN_FOOTPRINT_CHANNEL_KEY, IDENTITY_CHANNEL_KEY))
+                    frame_tok = vers[CHANNEL_KEY].token if CHANNEL_KEY in vers else None
+                    fp_tok = vers[TRAIN_FOOTPRINT_CHANNEL_KEY].token if TRAIN_FOOTPRINT_CHANNEL_KEY in vers else None
+                    id_tok = vers[IDENTITY_CHANNEL_KEY].token if IDENTITY_CHANNEL_KEY in vers else None
+                except (OSError, KeyError, ValueError, RuntimeError):
+                    pass
+            topo_key = None
+            if self._world_repo is not None:
+                try:
+                    bundle = self._world_repo.get_topology_bundle()
+                    topo_key = (bundle.session_id, bundle.topology_id)
+                except (OSError, KeyError, ValueError, RuntimeError):
+                    topo_key = None
+            cache_key = (topo_key, frame_tok, fp_tok, id_tok)
+            if (frame_tok is not None and topo_key is not None
+                    and self._dispatch_snapshot_cache is not None
+                    and self._dispatch_snapshot_cache[0] == cache_key):
+                cached = self._dispatch_snapshot_cache[1]
+                # Refresh wall-clock observation age without re-parsing the same frame.
+                fp_gen = self._footprint_cache[2].get("generated_at") if self._footprint_cache else None
+                if isinstance(fp_gen, (int, float)) and 0 <= now - fp_gen <= 3:
+                    return cached
+            snap = self._build_snapshot(display_name=None, include_parts=False, include_sections=False)
+            if frame_tok is not None and topo_key is not None and snap.get("topology_id") == topo_key[1]:
+                self._dispatch_snapshot_cache = (cache_key, snap)
+            else:
+                self._dispatch_snapshot_cache = None
+            return snap
 
     def runtime_status(self) -> dict[str, Any]:
         """Report only the current Loader/Controller transport health."""

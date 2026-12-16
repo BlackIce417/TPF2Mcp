@@ -89,6 +89,8 @@ function M.dispatch(command)
     end
     if type(command.operation_id) ~= "string" or command.operation_id == "" then return reject("INVALID_REQUEST", "operation_id is required") end
     if executed[command.operation_id] then return true, { accepted = true, engine_command_sent = false, code = "ALREADY_EXECUTED", operation_id = command.operation_id } end
+    local vehicle_management = require "tpf2_mcp/operations/vehicle_management"
+    if vehicle_management.operations[operation_type] then return vehicle_management.dispatch(command) end
     if operation_type == "DISABLE_WRITE_OPERATIONS" then
         -- One-way in-memory kill switch for bounded live acceptance.  A file
         -- change cannot revoke permissions from an already loaded Lua module,

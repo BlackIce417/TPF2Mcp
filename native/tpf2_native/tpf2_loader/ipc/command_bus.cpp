@@ -20,7 +20,11 @@ bool supported(std::uint32_t opcode) noexcept
     case Opcode::Ping: case Opcode::GetControlState: case Opcode::GetGameState:
     case Opcode::GetTelemetry: case Opcode::SetLineStopPolicy: case Opcode::HoldTrain:
     case Opcode::ReleaseTrain: case Opcode::StopTrain: case Opcode::ResumeTrain:
-    case Opcode::AddLineStopPlatform: case Opcode::RemoveLineStopPlatform: return true;
+    case Opcode::AddLineStopPlatform: case Opcode::RemoveLineStopPlatform:
+    case Opcode::GetVehicleManagement: case Opcode::AddTrainUnit: case Opcode::RemoveTrainUnit:
+    case Opcode::EditTrainConsist: case Opcode::ReplaceTrain: case Opcode::BuyTrain:
+    case Opcode::CloneTrain: case Opcode::SendTrainToDepot: case Opcode::SellTrain:
+    case Opcode::AssignTrainToLine: return true;
     default: return false;
     }
 }

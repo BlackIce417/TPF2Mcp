@@ -17,10 +17,14 @@ MAPPING = 'Local\\tpf2mcp_loader_cmd_v1'
 MUTEX = 'Local\\tpf2mcp_loader_cmd_mutex_v1'
 REPLY_EVENT = 'Local\\tpf2mcp_loader_cmd_reply_v1'
 IDLE, READY, TAKEN, COMPLETE, REJECTED, CANCELLED = range(6)
-READ_OPCODES = {'ping': 1, 'get_control_state': 2, 'get_game_state': 3, 'get_operational_telemetry': 4}
+READ_OPCODES = {'ping': 1, 'get_control_state': 2, 'get_game_state': 3, 'get_operational_telemetry': 4,
+                'get_vehicle_management': 5}
 WRITE_OPCODES = {'SET_LINE_STOP_POLICY': 0x101, 'HOLD_VEHICLE_AT_TERMINAL': 0x102,
                  'ADD_LINE_STOP_PLATFORM': 0x106, 'REMOVE_LINE_STOP_PLATFORM': 0x107,
                  'RELEASE_VEHICLE_FROM_HOLD': 0x103, 'STOP_VEHICLE': 0x104, 'START_VEHICLE': 0x105}
+WRITE_OPCODES.update(dict(zip((
+    'ADD_TRAIN_UNIT', 'REMOVE_TRAIN_UNIT', 'EDIT_TRAIN_CONSIST', 'REPLACE_TRAIN',
+    'BUY_TRAIN', 'CLONE_TRAIN', 'SEND_TRAIN_TO_DEPOT', 'SELL_TRAIN', 'ASSIGN_TRAIN_TO_LINE'), range(0x108, 0x111))))
 
 
 def command_opcode(command, params):

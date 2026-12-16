@@ -2,6 +2,9 @@
 
 ## Python
 
+UI FastAPI 后端已迁至 `ui/backend/tpf2_ui/`，启动入口 `ui/backend/start_api.py`；HTTP 路由、Web 状态与预览/存储代码以该目录为准。
+旧 `mcp_server/src/tpf2_mcp/web/` 仅作兼容导入转发，`mcp_server/start_api.py` 为兼容启动器。
+
 `mcp_server/start_server.py`、`start_http_server.py`、`start_api.py` 保留为外部启动入口。
 包内部不再通过旧的扁平模块路径导入；调用者使用以下分类路径。
 
@@ -58,6 +61,9 @@ config/         settings.lua
 - DLL 名称和共享内存协议保持原样。生成物输出到 `.tmp-build/native/`，不进入源码目录或 Git。
 
 ## 工具和发布
+
+新版 UI 工程位于 `ui/frontend/`，采用 Vue 3 + Vue Router + Vite，使用独立锁文件、依赖和构建目录。
+开发端口 5174，后端代理默认 8765。旧 `ui/rail-map/` 暂保留；当前地图及业务界面尚未迁移，新版暂提供入口布局与连接状态查询。
 
 | 入口 | 用途 |
 | --- | --- |

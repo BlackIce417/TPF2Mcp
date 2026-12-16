@@ -60,6 +60,16 @@ def _command_text(tool, target, parameters):
     if tool == 'move_train_route':
         return f"{train}，按指定原生路径以{parameters['speed_kmh']:g} km/h速度上限移动至子边下标{parameters['target_index']}的{parameters['target_offset_m']:g}米处，到点扣停（按列车中心计）"
     if tool == 'release_train_movement': return f'{train}，释放移动接管'
+    if tool in ('add_train_unit', 'remove_train_unit'):
+        action = '增加' if tool.startswith('add') else '删除'
+        return f"{train}，{action}编组单元{parameters['group_index']}，车型{parameters.get('resource_key', '现有单元')}"
+    if tool in ('edit_train_consist', 'replace_train'):
+        return f"{train}，{'编辑' if tool.startswith('edit') else '更新'}编组，配置{len(parameters['units'])}个单元"
+    if tool == 'buy_train': return f"购买列车，车库{parameters['depot_id']}，配置{len(parameters['units'])}个单元"
+    if tool == 'clone_train': return f"{train}，克隆至车库{parameters['depot_id']}"
+    if tool == 'sell_train': return f'{train}，出售整列列车'
+    if tool == 'send_train_to_depot': return f"{train}，回送最近可达车库，到库出售={parameters['sell_on_arrival']}"
+    if tool == 'assign_train_to_line': return f"{train}，分配至线路{parameters['line_id']}，下一停站序号{parameters['stop_index']}"
     return str(tool)
 
 

@@ -27,23 +27,65 @@ template<class T> T load(const void* p, size_t offset = 0) {
 template<class T> void store(void* p, size_t offset, const T& value) {
     std::memcpy(static_cast<char*>(p) + offset, &value, sizeof(T));
 }
-// Per-callback region cache. Never retain component/System addresses between updates.
+inline int64_t qpc_now() noexcept { LARGE_INTEGER v{}; QueryPerformanceCounter(&v); return v.QuadPart; }
+struct PerfBreakdown {
+    int64_t memory_validation_ticks{};
+    uint32_t virtual_query_count{};
+    uint32_t memory_cache_hits{};
+    uint32_t memory_cache_misses{};
+    int64_t vehicle_collection_ticks{};
+    int64_t cargo_capacity_ticks{};
+    int64_t cargo_count_ticks{};
+    int64_t geometry_ticks{};
+    int64_t route_window_ticks{};
+    int64_t binary_build_ticks{};
+    int64_t json_serialization_ticks{};
+    int64_t shared_memory_publish_ticks{};
+};
+// Per-callback region cache (strictly single-frame; never retained across updates).
 struct Memory {
     struct Region { uintptr_t start, end; };
     std::vector<Region> regions;
+    PerfBreakdown* perf{};
     bool readable(const void* p, size_t size) {
+        int64_t t0 = perf ? qpc_now() : 0;
         uintptr_t pos = reinterpret_cast<uintptr_t>(p), end = pos + size;
-        if (!pos || !size || end < pos) return false;
+        if (!pos || !size || end < pos) { if (perf) perf->memory_validation_ticks += qpc_now() - t0; return false; }
         while (pos < end) {
-            auto it = std::find_if(regions.begin(), regions.end(), [pos](auto r) { return r.start <= pos && pos < r.end; });
-            if (it != regions.end()) { pos = it->end; continue; }
+            auto it = std::upper_bound(regions.begin(), regions.end(), pos,
+                [](uintptr_t addr, const Region& r) { return addr < r.start; });
+            if (it != regions.begin()) {
+                auto prev = std::prev(it);
+                if (prev->start <= pos && pos < prev->end) {
+                    if (perf) ++perf->memory_cache_hits;
+                    pos = prev->end;
+                    continue;
+                }
+            }
+            if (perf) { ++perf->memory_cache_misses; ++perf->virtual_query_count; }
             MEMORY_BASIC_INFORMATION m{};
             if (!VirtualQuery(reinterpret_cast<void*>(pos), &m, sizeof(m)) || m.State != MEM_COMMIT ||
-                (m.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+                (m.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+                if (perf) perf->memory_validation_ticks += qpc_now() - t0;
+                return false;
+            }
             Region region{reinterpret_cast<uintptr_t>(m.BaseAddress), reinterpret_cast<uintptr_t>(m.BaseAddress) + m.RegionSize};
-            if (region.end <= pos) return false;
-            regions.push_back(region); pos = region.end;
+            if (region.end <= pos) { if (perf) perf->memory_validation_ticks += qpc_now() - t0; return false; }
+            auto ins = regions.insert(it, region);
+            if (ins != regions.begin() && std::prev(ins)->end >= ins->start) {
+                auto prev = std::prev(ins);
+                if (ins->end > prev->end) prev->end = ins->end;
+                ins = regions.erase(ins);
+                ins = std::prev(ins);
+            }
+            auto next = std::next(ins);
+            if (next != regions.end() && ins->end >= next->start) {
+                if (next->end > ins->end) ins->end = next->end;
+                regions.erase(next);
+            }
+            pos = region.end;
         }
+        if (perf) perf->memory_validation_ticks += qpc_now() - t0;
         return true;
     }
     size_t vector_size(Vector v, size_t stride, size_t maximum) {
@@ -120,6 +162,7 @@ struct Quality {
     uint32_t unverified_passenger_trains{}, missing_seat_entities{};
     uint32_t first_vehicle{}, first_expected{}, first_assigned{};
 } quality;
+PerfBreakdown last_perf;
 bool faulted{};
 SRWLOCK sample_lock = SRWLOCK_INIT;
 
@@ -215,7 +258,10 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     LARGE_INTEGER started{}, finished{}, frequency{};
     QueryPerformanceCounter(&started); QueryPerformanceFrequency(&frequency);
     Memory m;
+    last_perf = {};
+    m.perf = &last_perf;
     quality = {};
+    int64_t t_stage = qpc_now();
     auto game_time = m.component(engine, c.world_entity, ty.game_time, 56);
     auto game_speed = m.component(engine, c.world_entity, ty.game_speed, 8);
     if (!game_time || !game_speed) throw "SIMULATION_CLOCK_UNAVAILABLE";
@@ -253,10 +299,14 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     std::unordered_map<uint32_t, uint32_t> train_rows;
     for (uint32_t i = 0; i < h.train_count; ++i) train_rows.emplace(static_cast<uint32_t>(load<TrainWrapper>(frame.data(), h.trains_offset + i * sizeof(TrainWrapper)).entity_id), i);
     Json positions, footprints;
+    int64_t t_json_prefix = qpc_now();
+    last_perf.vehicle_collection_ticks += t_json_prefix - t_stage;
     prefix(positions, sampled, "vehicle_positions", "OPERATIONAL_VEHICLE_POSITION_FRAME");
     prefix(footprints, sampled, "train_footprints", "OPERATIONAL_TRAIN_FOOTPRINT_FRAME");
+    last_perf.json_serialization_ticks += qpc_now() - t_json_prefix;
     size_t trains_seen = 0;
     for (size_t vi = 0; vi < ids.size(); ++vi) {
+        int64_t t_v0 = qpc_now();
         uint32_t id = ids[vi];
         void* tv = m.component(engine, id, ty.vehicle, 360);
         if (!tv) throw "VEHICLE_COMPONENT_MISSING";
@@ -270,7 +320,11 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
             if (index >= 0 && size_t(index) < edge_count) edge = load<PathEdge>(reinterpret_cast<void*>(edges.begin + sizeof(PathEdge) * index));
         }
         const bool valid_edge = edge.entity && index >= 0 && size_t(index) < edge_count && edge.direction <= 1;
+        int64_t t_g0 = qpc_now();
+        last_perf.vehicle_collection_ticks += t_g0 - t_v0;
         Bounds root_bounds{}; bool root_valid = bounds(m, engine, id, ty, root_bounds);
+        int64_t t_p0 = qpc_now();
+        last_perf.geometry_ticks += t_p0 - t_g0;
         if (vi < 2048) {
         if (vi) positions.raw(",");
         positions.raw("{\"entity_id\":").integer(id).raw(",\"line_id\":").integer(load<uint32_t>(tv, 160)).raw(",\"raw_state\":").integer(load<int>(tv, 144))
@@ -285,11 +339,13 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         if (path) positions.boolean(load<uint8_t>(path, 88) != 0); else positions.raw("null");
         positions.raw("}");
         }
+        int64_t t_tr0 = qpc_now();
+        last_perf.json_serialization_ticks += t_tr0 - t_p0;
         if (load<int>(tv) != 1) continue;
         auto train = m.component(engine, id, ty.train, 32);
-        if (!train) continue; // Same as Lua: trains without a body are omitted.
+        if (!train) { last_perf.vehicle_collection_ticks += qpc_now() - t_tr0; continue; } // Same as Lua: trains without a body are omitted.
         Vector parts = load<Vector>(train); size_t part_count = m.vector_size(parts, 4, 256);
-        if (!part_count) continue;
+        if (!part_count) { last_perf.vehicle_collection_ticks += qpc_now() - t_tr0; continue; }
         auto row_it = train_rows.find(id);
         if (row_it == train_rows.end()) { request(c.epoch); throw "CONSIST_METADATA_REQUIRED"; }
         auto offset = h.trains_offset + row_it->second * sizeof(TrainWrapper);
@@ -299,6 +355,8 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         if (m.vector_size(configs, 128, 256) != part_count) throw "CONSIST_CONFIG_MISMATCH";
         auto info_it = info.find(id);
         if (info_it == info.end() || m.vector_size(info_it->second, 24, 256) != part_count) throw "CARGO_INFO_UNAVAILABLE";
+        int64_t t_cc0 = qpc_now();
+        last_perf.vehicle_collection_ticks += t_cc0 - t_tr0;
         Vector total_counts{};
         auto counts_it = counts.find(id);
         if (counts_it != counts.end()) total_counts = load<Vector>(counts_it->second);
@@ -308,6 +366,8 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         // traverse passenger entities or distribute cargo using visual offsets.
         for (size_t cargo = 0; cargo < count_types; ++cargo)
             if (count(cargo) < 0) throw "INVALID_CARGO_COUNT";
+        int64_t t_rw0 = qpc_now();
+        last_perf.cargo_count_ticks += t_rw0 - t_cc0;
         std::array<uint32_t, 256> capacities{};
         if (trains_seen++) footprints.raw(",");
         footprints.raw("{\"entity_id\":").integer(id).raw(",\"brake_decel_mps2\":").number(brake)
@@ -328,6 +388,8 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         footprints.raw("},\"train_envelope\":{\"source_status\":\"ENGINE_TRAIN_COMPONENT\",\"expected_parts\":").integer(part_count)
             .raw(",\"reservation_fields\":{\"value_type\":\"userdata\",\"reservedFrom\":{\"type\":\"number\",\"value\":").integer(load<int>(train, 24))
             .raw("},\"reservedTo\":{\"type\":\"number\",\"value\":").integer(load<int>(train, 28)).raw("}},\"parts\":[");
+        int64_t t_bb0 = qpc_now();
+        last_perf.route_window_ticks += t_bb0 - t_rw0;
         bool complete = true;
         t.line_entity_id = load<uint32_t>(tv, 160); t.state = load<uint32_t>(tv, 144);
         t.current_speed_mps = speed; t.acceleration_mps2 = accel; t.brake_deceleration_mps2 = brake;
@@ -353,7 +415,9 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         t.commanded_speed_limit_mps = unknown; // Controller rules remain a separate authority.
         t.effective_speed_limit_mps = t.technical_max_speed_mps;
         if (std::isfinite(t.track_speed_limit_mps)) t.effective_speed_limit_mps = (std::min)(t.effective_speed_limit_mps, t.track_speed_limit_mps);
+        last_perf.binary_build_ticks += qpc_now() - t_bb0;
         for (size_t pi = 0; pi < part_count; ++pi) {
+            int64_t t_pb0 = qpc_now();
             uint32_t part_id = load<uint32_t>(reinterpret_cast<void*>(parts.begin + 4 * pi));
             auto po = h.parts_offset + (t.parts_offset + pi) * sizeof(VehiclePartWrapper);
             auto p = load<VehiclePartWrapper>(frame.data(), po);
@@ -361,7 +425,11 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
             if (p.entity_id != part_id || p.model_id != load<uint32_t>(config)) { request(c.epoch); throw "CONSIST_METADATA_REQUIRED"; }
             p.flags &= ~(PartReversed | PartCargoVerified);
             if (load<uint8_t>(config, 4)) p.flags |= PartReversed;
+            int64_t t_pg0 = qpc_now();
+            last_perf.binary_build_ticks += t_pg0 - t_pb0;
             Bounds b{}; bool valid = bounds(m, engine, part_id, ty, b); complete = complete && valid;
+            int64_t t_pg1 = qpc_now();
+            last_perf.geometry_ticks += t_pg1 - t_pg0;
             p.center = valid ? center(b) : Vec3f{unknown, unknown, unknown};
             p.world_aabb = valid ? Aabb3f{b.min,b.max} : Aabb3f{{unknown,unknown,unknown},{unknown,unknown,unknown}};
             p.sample_sequence = h.sample_sequence; p.sample_time_us = h.sample_time_us;
@@ -371,6 +439,8 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
             p.passenger_load_offset = p.freight_load_offset = 0;
             p.passenger_load_count = p.passenger_compartment_count = 0;
             p.freight_load_count = p.freight_compartment_count = 0;
+            int64_t t_cap0 = qpc_now();
+            last_perf.binary_build_ticks += t_cap0 - t_pg1;
             auto compartments = load<Vector>(reinterpret_cast<void*>(info_it->second.begin + pi * 24));
             size_t compartment_count = m.vector_size(compartments, 24, 256);
             for (size_t ci = 0; ci < compartment_count; ++ci) {
@@ -388,11 +458,18 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
                     part_capacity += static_cast<uint32_t>(capacity);
                 }
             }
+            int64_t t_pj0 = qpc_now();
+            last_perf.cargo_capacity_ticks += t_pj0 - t_cap0;
             if (pi) footprints.raw(","); footprints.raw("{\"entity_id\":").integer(part_id).raw(",\"position\":");
             if (valid) footprints.vec(p.center).raw(",\"bounds\":{\"min\":").vec(b.min).raw(",\"max\":").vec(b.max).raw("}");
             else footprints.raw("null,\"bounds\":null");
-            footprints.raw("}"); store(frame.data(), po, p);
+            footprints.raw("}");
+            int64_t t_pj1 = qpc_now();
+            last_perf.json_serialization_ticks += t_pj1 - t_pj0;
+            store(frame.data(), po, p);
+            last_perf.binary_build_ticks += qpc_now() - t_pj1;
         }
+        int64_t t_sum0 = qpc_now();
         if (complete) t.flags |= TrainPartsComplete;
         t.passenger_capacity = capacities[0];
         for (size_t cargo = 1; cargo < capacities.size(); ++cargo) {
@@ -419,9 +496,13 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         t.freight_summary_count = static_cast<uint16_t>(freight_count);
         t.gross_weight_t = t.empty_weight_t + t.passenger_weight_t + t.freight_weight_t;
         store(frame.data(), offset, t);
+        int64_t t_sum1 = qpc_now();
+        last_perf.cargo_count_ticks += t_sum1 - t_sum0;
         footprints.raw("],\"complete\":").boolean(complete).raw("}}");
+        last_perf.json_serialization_ticks += qpc_now() - t_sum1;
     }
     if (trains_seen != h.train_count) { request(c.epoch); throw "TRAIN_SET_CHANGED"; }
+    int64_t t_fin0 = qpc_now();
     auto append = [&](const auto& entries) {
         if (entries.empty()) return;
         auto begin = reinterpret_cast<const char*>(entries.data());
@@ -436,13 +517,18 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     if (frame.size() > 16*1024*1024) throw "FRAME_TOO_LARGE";
     h.total_size = static_cast<uint32_t>(frame.size());
     store(frame.data(), 0, h);
+    int64_t t_fin1 = qpc_now();
+    last_perf.binary_build_ticks += t_fin1 - t_fin0;
     QueryPerformanceCounter(&finished);
     double duration = double(finished.QuadPart - started.QuadPart) * 1000 / frequency.QuadPart;
     positions.raw("],\"counts\":{\"vehicles\":").integer((std::min)(ids.size(), size_t(2048))).raw(",\"maximum\":2048,\"truncated\":").boolean(ids.size() > 2048).raw("},\"duration_ms\":").number(duration).raw("}");
     footprints.raw("],\"counts\":{\"vehicles\":").integer(trains_seen).raw("},\"duration_ms\":").number(duration).raw("}");
+    int64_t t_pub0 = qpc_now();
+    last_perf.json_serialization_ticks += t_pub0 - t_fin1;
     if (!publish(c.epoch, "train-wrappers-v1.bin", frame.data(), frame.size()) ||
         !publish(c.epoch, "operational-telemetry-vehicle_positions.json", positions.text.data(), positions.text.size()) ||
         !publish(c.epoch, "operational-telemetry-train_footprints.json", footprints.text.data(), footprints.text.size())) throw "PUBLICATION_REJECTED";
+    last_perf.shared_memory_publish_ticks += qpc_now() - t_pub0;
     motion.clear();
     for (uint32_t i = 0; i < h.train_count; ++i) {
         auto t = load<TrainWrapper>(frame.data(), h.trains_offset + i * sizeof(TrainWrapper));
@@ -483,9 +569,25 @@ void sample(void* system, void* engine) {
         collect(system, engine, types(engine), c);
     } catch (const char* message) { error = message; } catch (...) { error = "NATIVE_TELEMETRY_EXCEPTION"; }
     QueryPerformanceCounter(&end);
+    double total_ms = double(end.QuadPart - begin.QuadPart) * 1000 / frequency.QuadPart;
+    auto to_ms = [&](int64_t ticks) { return double(ticks) * 1000 / frequency.QuadPart; };
+    uint64_t total_lookups = uint64_t(last_perf.memory_cache_hits) + uint64_t(last_perf.memory_cache_misses);
+    double hit_rate = total_lookups ? double(last_perf.memory_cache_hits) / double(total_lookups) : 1.0;
     Json status; status.raw("{\"schema_version\":1,\"source\":\"NATIVE_ENGINE_UPDATE\",\"session_id\":").string(c.session)
         .raw(",\"generated_at\":").integer(std::time(nullptr)).raw(",\"sample_sequence\":").integer(sequence)
-        .raw(",\"duration_ms\":").number(double(end.QuadPart - begin.QuadPart) * 1000 / frequency.QuadPart)
+        .raw(",\"duration_ms\":").number(total_ms)
+        .raw(",\"breakdown\":{\"memory_validation_ms\":").number(to_ms(last_perf.memory_validation_ticks))
+        .raw(",\"virtual_query_count\":").integer(last_perf.virtual_query_count)
+        .raw(",\"memory_cache_hit_rate\":").number(hit_rate)
+        .raw(",\"vehicle_collection_ms\":").number(to_ms(last_perf.vehicle_collection_ticks))
+        .raw(",\"cargo_capacity_ms\":").number(to_ms(last_perf.cargo_capacity_ticks))
+        .raw(",\"cargo_count_ms\":").number(to_ms(last_perf.cargo_count_ticks))
+        .raw(",\"geometry_ms\":").number(to_ms(last_perf.geometry_ticks))
+        .raw(",\"route_window_ms\":").number(to_ms(last_perf.route_window_ticks))
+        .raw(",\"binary_build_ms\":").number(to_ms(last_perf.binary_build_ticks))
+        .raw(",\"json_serialization_ms\":").number(to_ms(last_perf.json_serialization_ticks))
+        .raw(",\"shared_memory_publish_ms\":").number(to_ms(last_perf.shared_memory_publish_ticks))
+        .raw(",\"total_ms\":").number(total_ms).raw("}")
         .raw(",\"unverified_passenger_trains\":").integer(quality.unverified_passenger_trains)
         .raw(",\"missing_seat_entities\":").integer(quality.missing_seat_entities)
         .raw(",\"first_unverified_vehicle\":").integer(quality.first_vehicle)

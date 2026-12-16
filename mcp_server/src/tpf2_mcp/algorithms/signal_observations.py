@@ -6,6 +6,36 @@ def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def _decode_signal_states(payload):
+    """Support both legacy dict-list format and COMPACT_FULL_V1 compact full snapshot."""
+    raw_list = payload.get('signal_states', [])
+    by_id = {}
+    if payload.get('encoding') == 'COMPACT_FULL_V1':
+        for row in raw_list:
+            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                continue
+            eid, raw_entries = row[0], row[1]
+            entries = []
+            for item in (raw_entries or []):
+                if not isinstance(item, (list, tuple)) or len(item) < 4:
+                    continue
+                sig_idx, sig_type, raw_state, state_time = item[0], item[1], item[2], item[3]
+                observed = _number(raw_state)
+                entries.append({
+                    'signal_index': sig_idx,
+                    'signal_type': sig_type,
+                    'raw_state': raw_state if observed else None,
+                    'state_time': state_time if _number(state_time) else None,
+                    'status': 'RAW_ANIMATION_OBSERVED' if observed else 'API_FIELD_UNAVAILABLE',
+                })
+            by_id[eid] = {'entity_id': eid, 'entries': entries}
+        return by_id
+    for x in raw_list:
+        if isinstance(x, dict):
+            by_id[x.get('entity_id')] = x
+    return by_id
+
+
 def merge_signal_states(signals, payload, *, session_id, now, maximum_age=2.5,
                         inventory_generated_at=None):
     sampled = payload.get('generated_at')
@@ -16,7 +46,7 @@ def merge_signal_states(signals, payload, *, session_id, now, maximum_age=2.5,
         reason = 'SIGNAL_INVENTORY_MISMATCH'
     elif not _number(sampled) or not 0 <= now - sampled <= maximum_age:
         reason = 'SIGNAL_STATE_STALE'
-    by_id = {x.get('entity_id'): x for x in payload.get('signal_states', [])} if not reason else {}
+    by_id = _decode_signal_states(payload) if not reason else {}
     output = []
     for signal in signals:
         observation = by_id.get(signal['entity_id'])

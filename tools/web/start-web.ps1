@@ -7,8 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repository = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $pythonExe = (Get-Command $Python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-$apiLauncher = Join-Path $repository 'mcp_server\start_api.py'
-$frontend = Join-Path $repository 'ui\rail-map'
+$apiLauncher = Join-Path $repository 'ui\backend\start_api.py'
+$frontend = Join-Path $repository 'ui\frontend'
 $package = Join-Path $frontend 'package.json'
 $vite = Join-Path $frontend 'node_modules\.bin\vite.cmd'
 
@@ -38,7 +38,7 @@ $api = Start-Process -FilePath $pythonExe `
 try {
     $env:TPF2_API_TARGET = "http://127.0.0.1:$ApiPort"
     Write-Host "FastAPI JSON API: http://127.0.0.1:$ApiPort/api/docs"
-    Write-Host "Vite frontend:      http://127.0.0.1:$FrontendPort/?view=network"
+    Write-Host "Vite frontend:      http://127.0.0.1:$FrontendPort/"
     Write-Host 'Press Ctrl+C to stop both development processes.'
     & $vite --host 127.0.0.1 --port $FrontendPort
 } finally {

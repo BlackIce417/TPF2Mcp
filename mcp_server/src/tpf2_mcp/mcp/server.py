@@ -7,6 +7,8 @@ import re
 import time
 from typing import Any
 from tpf2_mcp.mcp.tool_definitions import _TRAIN_CONTROL_TOOLS, _RUNTIME_STATUS_TOOL
+from tpf2_mcp.mcp.timetable_mcp import SPECS as TIMETABLE, TOOLS as TIMETABLE_TOOLS, WRITES as TIMETABLE_WRITES
+from tpf2_mcp.services.timetable import TimetableService
 from tpf2_mcp.mcp.rules_mcp import DISPATCH_RULES_TOOL
 from tpf2_mcp.repositories.dispatch_rules import DispatchRulesError, get_dispatch_rules
 
@@ -15,6 +17,8 @@ from tpf2_mcp.services.train_control import TrainControlError, TrainControlServi
 from tpf2_mcp.services.stop_control import StopControlService, STOP_CONTROL_TOOLS, OPERATIONS as STOP_CONTROL_OPERATIONS
 from tpf2_mcp.mcp.movement_mcp import MovementService, MOVEMENT_TOOLS, MOVEMENT_TOOL_NAMES, MOVEMENT_WRITES
 from tpf2_mcp.mcp.demand_mcp import DemandService, DEMAND_TOOLS, DEMAND_TOOL_NAMES
+from tpf2_mcp.mcp.vehicle_management_mcp import VEHICLE_TOOLS, VEHICLE_TOOL_NAMES, VEHICLE_WRITES
+from tpf2_mcp.services.vehicle_management import VehicleManagementService
 from tpf2_mcp.common.audit import write_audit, safe_arguments
 from tpf2_mcp.common import dispatch_log
 from tpf2_mcp.mcp.world_mcp import (
@@ -51,8 +55,10 @@ def _error(code: int, message: str, request_id: Any = None) -> dict[str, Any]:
 _loader_world_repository = LoaderWorldRepository()
 _train_control_service = TrainControlService(topology_reader=_loader_world_repository.get_full_network_topology)
 _stop_control_service = StopControlService()
+_timetable_service = TimetableService(_loader_world_repository, _train_control_service, _stop_control_service)
 _movement_service = MovementService()
 _demand_service = DemandService(_loader_world_repository)
+_vehicle_management_service = VehicleManagementService()
 
 
 _STATEFUL_TOOLS = {
@@ -62,12 +68,17 @@ _STATEFUL_TOOLS = {
 }
 _DESTRUCTIVE_TOOLS = {"continue_task", "cancel_task", "set_train_speed_limit", "cancel_train_speed_limit"}
 _IDEMPOTENT_WRITES = {"set_train_speed_limit", "cancel_train_speed_limit"}
+_STATEFUL_TOOLS.update(TIMETABLE_WRITES)
+_DESTRUCTIVE_TOOLS.update(TIMETABLE_WRITES)
 _STATEFUL_TOOLS.update(STOP_CONTROL_OPERATIONS)
 _DESTRUCTIVE_TOOLS.update(STOP_CONTROL_OPERATIONS)
 _IDEMPOTENT_WRITES.update(STOP_CONTROL_OPERATIONS)
 _STATEFUL_TOOLS.update(MOVEMENT_WRITES)
 _DESTRUCTIVE_TOOLS.update(MOVEMENT_WRITES)
 _IDEMPOTENT_WRITES.update(MOVEMENT_WRITES)
+_STATEFUL_TOOLS.update(VEHICLE_WRITES)
+_DESTRUCTIVE_TOOLS.update(VEHICLE_WRITES)
+_IDEMPOTENT_WRITES.update(VEHICLE_WRITES)
 
 
 def _tool_title(name: str) -> str:
@@ -108,7 +119,7 @@ _CURRENT_NATIVE_TOOL_NAMES = {
     "set_train_speed_limit",
     "cancel_train_speed_limit",
     "get_active_train_controls",
-} | WORLD_TOOL_NAMES | STOP_CONTROL_OPERATIONS.keys() | DEMAND_TOOL_NAMES | MOVEMENT_TOOL_NAMES
+} | WORLD_TOOL_NAMES | STOP_CONTROL_OPERATIONS.keys() | DEMAND_TOOL_NAMES | MOVEMENT_TOOL_NAMES | VEHICLE_TOOL_NAMES | TIMETABLE.keys()
 
 
 
@@ -160,7 +171,7 @@ def _handle(message: dict[str, Any], bridge: BridgeClient | MockBridge) -> dict[
             ),
         }}
     if method == "tools/list":
-        listed_tools = [_RUNTIME_STATUS_TOOL, *_TRAIN_CONTROL_TOOLS, *WORLD_TOOL_DEFINITIONS, *STOP_CONTROL_TOOLS, *DEMAND_TOOLS, *MOVEMENT_TOOLS, DISPATCH_RULES_TOOL]
+        listed_tools = [_RUNTIME_STATUS_TOOL, *_TRAIN_CONTROL_TOOLS, *WORLD_TOOL_DEFINITIONS, *STOP_CONTROL_TOOLS, *DEMAND_TOOLS, *MOVEMENT_TOOLS, *VEHICLE_TOOLS, *TIMETABLE_TOOLS, DISPATCH_RULES_TOOL]
         return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": _standardize_tools(listed_tools)}}
     if method == "resources/list":
         if not isinstance(bridge, MockBridge):
@@ -184,6 +195,22 @@ def _handle(message: dict[str, Any], bridge: BridgeClient | MockBridge) -> dict[
                 return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result(get_dispatch_rules())}
             if not isinstance(bridge, MockBridge) and name not in _CURRENT_NATIVE_TOOL_NAMES:
                 return _error(-32601, f"TOOL_ISOLATED: {name} has not been migrated to Loader/Controller V2", request_id)
+            if name in TIMETABLE:
+                try:
+                    value = _timetable_service.call(name, params.get('arguments', {}))
+                except ValueError as exc:
+                    return _error(-32602, str(exc), request_id)
+                except (OSError, KeyError, RuntimeError) as exc:
+                    return _error(-32001, str(exc), request_id)
+                return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result(value)}
+            if name in VEHICLE_TOOL_NAMES:
+                try:
+                    value = _vehicle_management_service.call(name, params.get('arguments', {}))
+                except ValueError as exc:
+                    return _error(-32602, str(exc), request_id)
+                except (OSError, KeyError, RuntimeError) as exc:
+                    return _error(-32001, str(exc), request_id)
+                return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result(value)}
             if name in MOVEMENT_TOOL_NAMES:
                 try:
                     value = _movement_service.call(name, params.get('arguments', {}))

@@ -431,21 +431,110 @@ function M.publish(sequence, channel)
     }
 end
 
+local identity_cache = {
+    initialized = false,
+    dirty = true,
+    by_id = {},
+    order = {},
+    cursor = 1,
+    last_reconcile_update = 0,
+}
+
+function M.reset_identities_cache()
+    identity_cache = { initialized = false, dirty = true, by_id = {}, order = {}, cursor = 1, last_reconcile_update = 0 }
+end
+
+function M.mark_identities_dirty()
+    identity_cache.dirty = true
+end
+
 function M.identities()
     local result = { schema_version = 1, source_status = "ENGINE_NAME_COMPONENT", trains = {}, errors = {} }
+    local next_by_id, next_order = {}, {}
     common.safe_for_each_entity("TRANSPORT_VEHICLE", function(entity)
         local vehicle = common.safe_get_component(entity, "TRANSPORT_VEHICLE", result.errors)
         if common.field(vehicle, "carrier") ~= 1 then return end
+        local id = entity_id(entity)
         local display_name = common.name_from_component(common.safe_get_component(entity, "NAME", result.errors))
-        result.trains[#result.trains + 1] = {
-            entity_id = entity_id(entity),
+        local row = {
+            entity_id = id,
             display_name = type(display_name) == "string" and display_name or nil,
             line_id = entity_id(common.field(vehicle, "line")),
         }
+        result.trains[#result.trains + 1] = row
+        next_by_id[id] = row
+        next_order[#next_order + 1] = id
     end, result.errors)
     table.sort(result.trains, function(a, b) return a.entity_id < b.entity_id end)
+    table.sort(next_order)
     result.count = #result.trains
+    identity_cache.initialized = true
+    identity_cache.dirty = false
+    identity_cache.by_id = next_by_id
+    identity_cache.order = next_order
+    identity_cache.cursor = 1
     return result
+end
+
+-- Batched incremental identity verification: avoids periodic full-fleet NAME spikes
+-- while covering save switches, entity replacement (even same count), line changes,
+-- vehicle-management commands, and manual player renames.
+function M.identities_if_changed(update_count, batch_size, reconcile_interval)
+    batch_size = batch_size or 16
+    reconcile_interval = reconcile_interval or 25
+    if not identity_cache.initialized or identity_cache.dirty then
+        local payload = M.identities()
+        identity_cache.last_reconcile_update = update_count or 0
+        return payload, true
+    end
+    local errors = {}
+    local changed = false
+    -- Periodic lightweight entity-ID-set & line_id reconciliation (no NAME lookups unless changed).
+    if (update_count or 0) - identity_cache.last_reconcile_update >= reconcile_interval then
+        identity_cache.last_reconcile_update = update_count or 0
+        local seen_count = 0
+        common.safe_for_each_entity("TRANSPORT_VEHICLE", function(entity)
+            local vehicle = common.safe_get_component(entity, "TRANSPORT_VEHICLE", errors)
+            if common.field(vehicle, "carrier") ~= 1 then return end
+            seen_count = seen_count + 1
+            local id = entity_id(entity)
+            local prev = identity_cache.by_id[id]
+            if not prev or prev.line_id ~= entity_id(common.field(vehicle, "line")) then
+                changed = true
+            end
+        end, errors)
+        if seen_count ~= #identity_cache.order then changed = true end
+        if changed then
+            return M.identities(), true
+        end
+    end
+    -- Batched NAME + line_id verification to catch manual player renames smoothly.
+    local total = #identity_cache.order
+    if total > 0 then
+        local checks = math.min(batch_size, total)
+        for _ = 1, checks do
+            if identity_cache.cursor > total then identity_cache.cursor = 1 end
+            local id = identity_cache.order[identity_cache.cursor]
+            identity_cache.cursor = identity_cache.cursor + 1
+            local prev = identity_cache.by_id[id]
+            local vehicle = common.safe_get_component(id, "TRANSPORT_VEHICLE", errors)
+            if not vehicle or common.field(vehicle, "carrier") ~= 1 then
+                changed = true
+                break
+            end
+            local name = common.name_from_component(common.safe_get_component(id, "NAME", errors))
+            name = type(name) == "string" and name or nil
+            local line = entity_id(common.field(vehicle, "line"))
+            if not prev or prev.display_name ~= name or prev.line_id ~= line then
+                changed = true
+                break
+            end
+        end
+    end
+    if changed then
+        return M.identities(), true
+    end
+    return nil, false
 end
 
 function M.probe(maximum)

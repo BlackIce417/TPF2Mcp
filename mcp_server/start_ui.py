@@ -20,5 +20,5 @@ sys.path.insert(0, str(SERVER_DIRECTORY / "src"))
 if not API_SERVER.is_file():
     raise SystemExit(f"Bundled API launcher not found: {API_SERVER}")
 
-print("start_ui.py is deprecated; starting the JSON API only. Run the frontend with npm run dev.", flush=True)
+print("Starting TPF2 MCP Web API & unified Vue 3 UI (ui/frontend/dist)...", flush=True)
 runpy.run_path(str(API_SERVER), run_name="__main__")

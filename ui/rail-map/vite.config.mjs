@@ -1,6 +1,7 @@
 import {cp, mkdir} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {defineConfig} from 'vite';
+import vue from '@vitejs/plugin-vue';
 
 const PROJECT_ROOT = import.meta.dirname;
 const SOURCE_ROOT = resolve(PROJECT_ROOT, 'src');
@@ -33,7 +34,7 @@ const proxy = {
 export default defineConfig({
   root: SOURCE_ROOT,
   publicDir: resolve(PROJECT_ROOT, 'public'),
-  plugins: [copyHtmlTemplates()],
+  plugins: [vue(), copyHtmlTemplates()],
   server: {proxy},
   preview: {proxy},
   build: {

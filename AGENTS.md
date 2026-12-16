@@ -68,6 +68,11 @@ Workshop 订阅 Mod 根目录：D:\Steam\steamapps\workshop\content\1066780\<wor
 
 ## Web 前后端与开发启动
 
+- UI 的 FastAPI 后端实现已独立到 `ui/backend/tpf2_ui/`，主启动入口为 `python ui/backend/start_api.py`。`mcp_server/start_api.py`、`tools/web/serve-rail-map.py`、`tpf2_mcp.web.*` 仅保留兼容转发，不得在兼容文件中新增业务实现。后端仍引用 `mcp_server/src` 的公共库；缓存位置不变。
+
+- 新 UI 前端为独立 Vue 3 工程 `ui/frontend/`（2026-11-13 起），开发端口 5174，API 代理默认 8765。用户已授权引入 Vue；Vue 页面固定结构使用 SFC template、事件使用 Vue 绑定，公共 CSS 位于 `src/styles/`。下述原生 HTML/DOM 约定适用于待迁移的旧 `ui/rail-map/`，不要求 Vue 页面手工更新 DOM。
+- 新工程使用 `npm --prefix ui/frontend run dev` 开发、`npm --prefix ui/frontend run build` 构建；发布资源输出 `ui/frontend/dist/`。现有完整 Mod 打包入口仍使用旧前端，正式切换需随业务页面迁移完成。
+
 - Web 前后端必须保持分离。后端是 FastAPI，只提供 `/api/*` JSON、OpenAPI 和 SSE，禁止在 Python 中拼接 HTML/JavaScript，也禁止用 FastAPI `StaticFiles` 挂载前端。
 - 前端位于 `ui/rail-map/`，当前技术栈是原生 HTML、CSS、JavaScript ES Modules 与 Vite；没有使用 Vue。源码统一位于 `ui/rail-map/src/`，按 `pages/`、`shared/`、`styles/`、`templates/` 拆分；固定结构使用 HTML `<template>`，禁止内联 `<style>`、内联脚本、`style` 属性和 `onclick` 等内联事件。
 - HTML 或 HTML 模板负责固定界面结构，CSS 负责样式，JavaScript 只负责 API 请求、向已有 DOM 填充数据、显隐、事件和页面状态；禁止用大量 `createElement()`、`appendElement()` 或字符串拼接动态搭建整个页面。只有数量不确定的线路、车辆、日志、车站等列表项和图形元素可以动态创建。

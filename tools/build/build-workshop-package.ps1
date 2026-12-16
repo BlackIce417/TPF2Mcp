@@ -142,7 +142,45 @@ foreach ($fileName in @('README.md', 'package.json', 'package-lock.json', 'vite.
 foreach ($directoryName in @('public', 'src')) {
     Copy-Item -LiteralPath (Join-Path $uiSource $directoryName) -Destination $uiDestination -Recurse
 }
-$toolDestination = Join-Path $destination 'tools'
+
+# Unified Vue 3 frontend (`ui\frontend`): build production `dist` and include source + built assets.
+$frontendSource = Join-Path $repository 'ui\frontend'
+$frontendDist = Join-Path $frontendSource 'dist'
+if (Test-Path -LiteralPath (Join-Path $frontendSource 'node_modules\.bin\vite.cmd') -PathType Leaf) {
+    Push-Location $frontendSource
+    try {
+        & npm run build | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Vue frontend production build failed with exit code $LASTEXITCODE" }
+    } finally {
+        Pop-Location
+    }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $frontendDist 'index.html') -PathType Leaf)) {
+    throw "Vue frontend production build missing: $frontendDist\index.html"
+}
+$frontendDestination = Join-Path $destination 'ui\frontend'
+New-Item -ItemType Directory -Force -Path $frontendDestination | Out-Null
+foreach ($fileName in @('README.md', 'index.html', 'package.json', 'package-lock.json', 'vite.config.mjs')) {
+    Copy-Item -LiteralPath (Join-Path $frontendSource $fileName) -Destination $frontendDestination
+}
+foreach ($directoryName in @('src', 'dist')) {
+    Copy-Item -LiteralPath (Join-Path $frontendSource $directoryName) -Destination $frontendDestination -Recurse
+}
+$timetableBundle = Get-ChildItem -LiteralPath (Join-Path $frontendDestination 'dist\assets') -Filter 'TimetableView-*.js' -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $timetableBundle) {
+    throw "Packaged frontend missing TimetableView build artifact under ui\frontend\dist\assets"
+}
+  # Standalone UI API: explicit source whitelist, no caches or virtual environments.
+  $backendSource = Join-Path $repository 'ui\backend'
+  $backendDestination = Join-Path $destination 'ui\backend'
+  New-Item -ItemType Directory -Force -Path (Join-Path $backendDestination 'tpf2_ui') | Out-Null
+  foreach ($fileName in @('start_api.py', 'requirements.txt', 'README.md')) {
+      Copy-Item -LiteralPath (Join-Path $backendSource $fileName) -Destination $backendDestination
+  }
+  foreach ($fileName in @('__init__.py', 'server.py', 'web_app.py', 'web_state.py', 'web_store.py', 'station_preview.py', 'station_log.py', 'rail_live.py')) {
+      Copy-Item -LiteralPath (Join-Path $backendSource "tpf2_ui\$fileName") -Destination (Join-Path $backendDestination 'tpf2_ui')
+  }
+  $toolDestination = Join-Path $destination 'tools'
 New-Item -ItemType Directory -Force -Path $toolDestination | Out-Null
 foreach ($fileName in @('web/serve-rail-map.py', 'web/start-web.ps1', 'visualization/export-rail-network-map.py', 'visualization/export-dispatch-regions.py', 'diagnostics/run-regional-dispatch.py', 'diagnostics/collect-regional-inputs.py', 'diagnostics/hot-reload-telemetry.py')) {
     $targetTool = Join-Path $toolDestination $fileName

@@ -59,6 +59,16 @@ function M.network_refresh_due()
 end
 
 local commands = {
+    [5] = {"get_vehicle_management"},
+    [0x108] = {"execute_operation", "ADD_TRAIN_UNIT"},
+    [0x109] = {"execute_operation", "REMOVE_TRAIN_UNIT"},
+    [0x10a] = {"execute_operation", "EDIT_TRAIN_CONSIST"},
+    [0x10b] = {"execute_operation", "REPLACE_TRAIN"},
+    [0x10c] = {"execute_operation", "BUY_TRAIN"},
+    [0x10d] = {"execute_operation", "CLONE_TRAIN"},
+    [0x10e] = {"execute_operation", "SEND_TRAIN_TO_DEPOT"},
+    [0x10f] = {"execute_operation", "SELL_TRAIN"},
+    [0x110] = {"execute_operation", "ASSIGN_TRAIN_TO_LINE"},
     [1] = {"ping"}, [2] = {"get_control_state"}, [3] = {"get_game_state"},
     [4] = {"get_operational_telemetry"},
     [0x101] = {"execute_operation", "SET_LINE_STOP_POLICY"},

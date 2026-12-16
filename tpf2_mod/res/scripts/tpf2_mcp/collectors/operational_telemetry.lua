@@ -555,7 +555,15 @@ function M.collect(section)
         result.probe_kind = "OPERATIONAL_SIGNAL_STATE_FRAME"
         result.source_status = signal_inventory_at and "API_STATE_PROBE" or "SIGNAL_INVENTORY_REQUIRED"
         result.inventory_generated_at = signal_inventory_at
-        result.signal_states = signal_state.collect(known_signal_ids, errors)
+        result.encoding = "COMPACT_FULL_V1"
+        result.entry_defaults = {
+            source = "SIGNAL_LIST.signals",
+            status = "RAW_ANIMATION_OBSERVED",
+            aspect = "UNKNOWN",
+            aspect_status = "ANIMATION_MAPPING_UNVERIFIED",
+        }
+        result.entry_fields = { "signal_index", "signal_type", "raw_state", "state_time" }
+        result.signal_states = signal_state.collect_compact(known_signal_ids, errors)
         result.simulation_clock = collect_simulation_clock(errors)
         result.counts = { signals = #result.signal_states }
     elseif section == "vehicles" then

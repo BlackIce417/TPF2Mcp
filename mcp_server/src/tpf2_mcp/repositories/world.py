@@ -3,17 +3,19 @@ from __future__ import annotations
 
 import time
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
 import threading
 from typing import Any, Callable
 
-from tpf2_mcp.transport.loader_telemetry import read_json_channel
+from tpf2_mcp.transport.loader_telemetry import read_bus_channel_versions, read_json_channel
 from tpf2_mcp.services.line_routes import TRAIN_ROUTES_TOOL, export_train_routes
 
 
 STATE_CHANNEL = "state.json"
 NETWORK_CHANNEL = "rail-network.json"
+SIGNALS_CHANNEL = "operational-telemetry-signals.json"
 HEARTBEAT_CHANNEL = "heartbeat.json"
 ENTITY_COLLECTIONS = {
     "town": "towns",
@@ -24,56 +26,144 @@ ENTITY_COLLECTIONS = {
 NETWORK_SECTIONS = ("nodes", "edges", "stations", "lines", "depots")
 
 
+@dataclass(frozen=True)
+class StaticTopologyBundle:
+    """Immutable process-shared static topology bundle (treat payloads as read-only)."""
+    session_id: str
+    capture_id: str
+    topology_id: str
+    channel_versions: tuple[Any, Any] | None
+    network: dict[str, Any]
+    signals: dict[str, Any]
+    topology: dict[str, Any]
+    occupancy_index: Any
+    station_nodes: dict[int, dict[str, Any]]
+    edge_by_id: dict[int, dict[str, Any]]
+
+
+_SHARED_TOPOLOGY_LOCK = threading.RLock()
+_SHARED_TOPOLOGY_BUNDLE: StaticTopologyBundle | None = None
+
+
+def invalidate_shared_topology_cache() -> None:
+    global _SHARED_TOPOLOGY_BUNDLE
+    with _SHARED_TOPOLOGY_LOCK:
+        _SHARED_TOPOLOGY_BUNDLE = None
+
+
 class LoaderWorldError(RuntimeError):
     """Loader world data is missing, stale, or structurally incompatible."""
 
 
 class LoaderWorldRepository:
     def __init__(self, *, reader: Callable[[str], dict] | None = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 version_reader: Callable[[tuple[str, ...]], dict[str, Any]] | None = None):
+        self._use_shared_cache = reader is None and version_reader is None
         if reader is None:
             from tpf2_mcp.transport.lua_commands import LoaderLuaCommandClient
             reader = LoaderLuaCommandClient.for_simulation().reader
+            if version_reader is None:
+                version_reader = read_bus_channel_versions
         self._reader = reader
+        self._version_reader = version_reader
         self._clock = clock
-        self._topology_lock = threading.Lock()
-        self._topology_cache: tuple[str, dict[str, Any]] | None = None
+        self._topology_lock = _SHARED_TOPOLOGY_LOCK if self._use_shared_cache else threading.RLock()
+        self._topology_bundle: StaticTopologyBundle | None = None
 
-    def get_full_network_topology(self) -> dict[str, Any]:
-        """获取全路网拓扑图：车站、道岔、信号机为节点，保留轨道端点与闭环锚点。"""
+    def _get_cached_bundle(self) -> StaticTopologyBundle | None:
+        return _SHARED_TOPOLOGY_BUNDLE if self._use_shared_cache else self._topology_bundle
+
+    def _set_cached_bundle(self, bundle: StaticTopologyBundle | None) -> None:
+        global _SHARED_TOPOLOGY_BUNDLE
+        if self._use_shared_cache:
+            _SHARED_TOPOLOGY_BUNDLE = bundle
+        else:
+            self._topology_bundle = bundle
+
+    def invalidate_topology_cache(self) -> None:
+        with self._topology_lock:
+            self._set_cached_bundle(None)
+
+    def _channel_version_pair(self) -> tuple[Any, Any] | None:
+        if self._version_reader is None:
+            return None
+        try:
+            versions = self._version_reader((NETWORK_CHANNEL, SIGNALS_CHANNEL))
+        except (OSError, KeyError, ValueError, RuntimeError) as exc:
+            raise LoaderWorldError(f"LOADER_CHANNEL_UNAVAILABLE: {exc}") from exc
+        net_v = versions.get(NETWORK_CHANNEL)
+        sig_v = versions.get(SIGNALS_CHANNEL)
+        if net_v is None or sig_v is None:
+            raise LoaderWorldError("LOADER_CHANNEL_UNAVAILABLE: rail-network or signals not published")
+        net_tok = net_v.token if hasattr(net_v, 'token') else net_v
+        sig_tok = sig_v.token if hasattr(sig_v, 'token') else sig_v
+        return (net_tok, sig_tok)
+
+    def get_topology_bundle(self) -> StaticTopologyBundle:
+        """Return process-shared immutable static topology bundle with zero-copy cache hit."""
         from tpf2_mcp.algorithms.generate_topology.gen_topology import generate_topology
         from tpf2_mcp.algorithms.generate_topology.station_topology_node import DEFAULT_SIGNAL_SEARCH_M
+        from tpf2_mcp.algorithms.train_dispatch import OccupancyIndex
 
         heartbeat, _ = self._heartbeat()
-        for _ in range(3):
-            network = self._read_current(NETWORK_CHANNEL, heartbeat)
-            signals = self._read_current('operational-telemetry-signals.json', heartbeat)
-            capture_id = network.get('capture_id')
-            if capture_id and capture_id == signals.get('capture_id'):
-                break
-        else:
-            raise LoaderWorldError('ASSET_CAPTURE_MISMATCH: rail network and signal inventories must share capture_id')
-        if network.get('status') != 'OK' or network.get('errors') or signals.get('errors'):
-            raise LoaderWorldError('ASSET_COLLECTION_INCOMPLETE: rail or signal collection has errors')
-        # Collection timestamps change even when the topology does not. Only
-        # structural inputs invalidate the expensive graph construction cache.
-        structural = {
-            'topology_algorithm_version': 2,
-            'network': {key: network.get(key) for key in ('schema_version', 'nodes', 'edges', 'stations')},
-            'signals': signals.get('signal_edge_objects'),
-            'session_id': signals.get('session_id'),
-            'signal_search_m': DEFAULT_SIGNAL_SEARCH_M,
-        }
-        fingerprint = hashlib.sha256(json.dumps(structural, sort_keys=True, allow_nan=False,
-                                                separators=(',', ':')).encode('utf-8')).hexdigest()
+        session_id = heartbeat['session_id']
+        version_pair = self._channel_version_pair()
+
+        # Fast path: version token + session match -> zero JSON parse, zero hash, zero deepcopy.
+        if version_pair is not None:
+            with self._topology_lock:
+                cached = self._get_cached_bundle()
+                if (cached is not None and cached.session_id == session_id
+                        and cached.channel_versions == version_pair):
+                    return cached
+
+        # Slow path: single-flight rebuild under lock with double-check.
         with self._topology_lock:
-            if self._topology_cache is None or self._topology_cache[0] != fingerprint:
+            version_pair = self._channel_version_pair()
+            cached = self._get_cached_bundle()
+            if (version_pair is not None and cached is not None
+                    and cached.session_id == session_id
+                    and cached.channel_versions == version_pair):
+                return cached
+
+            for _ in range(3):
+                before_ver = self._channel_version_pair()
+                network = self._read_current(NETWORK_CHANNEL, heartbeat)
+                signals = self._read_current(SIGNALS_CHANNEL, heartbeat)
+                after_ver = self._channel_version_pair()
+                capture_id = network.get('capture_id')
+                if (capture_id and capture_id == signals.get('capture_id')
+                        and (before_ver is None or before_ver == after_ver)):
+                    version_pair = after_ver
+                    break
+            else:
+                raise LoaderWorldError('ASSET_CAPTURE_MISMATCH: rail network and signal inventories must share capture_id')
+            if network.get('status') != 'OK' or network.get('errors') or signals.get('errors'):
+                raise LoaderWorldError('ASSET_COLLECTION_INCOMPLETE: rail or signal collection has errors')
+
+            structural = {
+                'topology_algorithm_version': 2,
+                'network': {key: network.get(key) for key in ('schema_version', 'nodes', 'edges', 'stations')},
+                'signals': signals.get('signal_edge_objects'),
+                'session_id': signals.get('session_id'),
+                'signal_search_m': DEFAULT_SIGNAL_SEARCH_M,
+            }
+            fingerprint = hashlib.sha256(json.dumps(structural, sort_keys=True, allow_nan=False,
+                                                    separators=(',', ':')).encode('utf-8')).hexdigest()
+
+            if cached is not None and cached.topology_id == fingerprint and cached.session_id == session_id:
+                topology_dict = dict(cached.topology)
+                occupancy_index = cached.occupancy_index
+                station_nodes = cached.station_nodes
+                edge_by_id = cached.edge_by_id
+            else:
                 try:
                     graph = generate_topology(network, signals)
                 except (ValueError, KeyError, TypeError) as exc:
                     raise LoaderWorldError(f'TOPOLOGY_GENERATION_FAILED: {exc}') from exc
-                value = graph.to_dict()
-                value.update({
+                topology_dict = graph.to_dict()
+                topology_dict.update({
                     'topology_id': fingerprint,
                     'generated_at': self._clock(),
                     'counts': {'nodes': len(graph.nodes), 'edges': len(graph.edges),
@@ -81,14 +171,36 @@ class LoaderWorldRepository:
                     'parameters': {'signal_search_m': DEFAULT_SIGNAL_SEARCH_M,
                                    'approach_limit_m': 800.0, 'switch_gap_m': 250.0},
                 })
-                self._topology_cache = (fingerprint, value)
-            result = copy.deepcopy(self._topology_cache[1])
-        result.update({'source': 'tpf2_loader_shared_memory', 'capture_id': capture_id,
-                       'session_id': signals.get('session_id'),
-                       'source_generated_at': network.get('generated_at'),
-                       'signal_generated_at': signals.get('generated_at')})
-        self.assert_session(heartbeat['session_id'])
-        return result
+                occupancy_index = OccupancyIndex(topology_dict)
+                station_nodes = {n['id']: n for n in topology_dict['nodes'] if n.get('station_wrapper') is not None}
+                edge_by_id = {e['id']: e for e in topology_dict['edges']}
+
+            topology_dict.update({
+                'source': 'tpf2_loader_shared_memory', 'capture_id': capture_id,
+                'session_id': signals.get('session_id'),
+                'source_generated_at': network.get('generated_at'),
+                'signal_generated_at': signals.get('generated_at'),
+            })
+            self.assert_session(session_id)
+            bundle = StaticTopologyBundle(
+                session_id=session_id,
+                capture_id=capture_id,
+                topology_id=fingerprint,
+                channel_versions=version_pair,
+                network=network,
+                signals=signals,
+                topology=topology_dict,
+                occupancy_index=occupancy_index,
+                station_nodes=station_nodes,
+                edge_by_id=edge_by_id,
+            )
+            self._set_cached_bundle(bundle)
+            return bundle
+
+    def get_full_network_topology(self, *, copy_result: bool = True) -> dict[str, Any]:
+        """获取全路网拓扑图：车站、道岔、信号机为节点，保留轨道端点与闭环锚点。"""
+        bundle = self.get_topology_bundle()
+        return copy.deepcopy(bundle.topology) if copy_result else bundle.topology
 
     def _read(self, channel: str) -> dict[str, Any]:
         try:
@@ -175,6 +287,7 @@ class LoaderWorldRepository:
         client = LoaderLuaCommandClient(reader=self._reader, timeout=60)
         client.call('get_game_state', {'force_refresh': True, 'refresh_assets': True},
                     expected_session=heartbeat['session_id'])
+        self.invalidate_topology_cache()
         return {**self.status(), 'network_refresh_status': 'QUEUED'}
 
     def entities(self, kind: str, *, offset: int, limit: int,

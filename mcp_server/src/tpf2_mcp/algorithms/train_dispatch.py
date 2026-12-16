@@ -46,6 +46,7 @@ class OccupancyIndex:
                 if edge['id'] < edge['reverse_edge_id']:
                     for segment in edge['track_segments']:
                         self._add(segment, None, node['id'])
+        self._sorted_sections = [(sid, sorted(arc_ids)) for sid, arc_ids in sorted(self.sections.items())]
 
     def _add(self, segment, section, station):
         a, b = sorted((segment['begin_position01'], segment['end_position01']))
@@ -87,15 +88,26 @@ class OccupancyIndex:
             result.reasons.append('TRACK_LOCATION_NOT_MAPPED')
         return asdict(result)
 
-    def overlay(self, trains, *, sampled_at, source_fresh, fleet_complete):
+    def overlay(self, trains, *, sampled_at, source_fresh, fleet_complete, include_sections=True):
+        occupied_by_section = {}
         for train in trains:
-            train['dispatch'] = self.train_state(train,sampled_at=sampled_at,source_fresh=source_fresh)
-        complete = fleet_complete and all(t['dispatch']['occupancy_status']=='CONFIRMED' for t in trains)
+            state = self.train_state(train, sampled_at=sampled_at, source_fresh=source_fresh)
+            train['dispatch'] = state
+            if include_sections and state['occupied_section_ids']:
+                entry = {'vehicle_id': train['vehicle_id'], 'display_name': train['display_name']}
+                for sid in state['occupied_section_ids']:
+                    occupied_by_section.setdefault(sid, []).append(entry)
+        complete = fleet_complete and all(t['dispatch']['occupancy_status'] == 'CONFIRMED' for t in trains)
+        if not include_sections:
+            return [], complete
+        clear_status = 'CLEAR' if complete else 'UNKNOWN'
         sections = []
-        for section_id, arc_ids in sorted(self.sections.items()):
-            occupants = [{'vehicle_id':t['vehicle_id'],'display_name':t['display_name']}
-                         for t in trains if section_id in t['dispatch']['occupied_section_ids']]
-            sections.append({'section_id':section_id,'directed_edge_ids':sorted(arc_ids),
-                             'occupying_trains':occupants,
-                             'status':'OCCUPIED' if occupants and source_fresh else 'CLEAR' if complete else 'UNKNOWN'})
+        for section_id, arc_ids in self._sorted_sections:
+            occupants = occupied_by_section.get(section_id)
+            sections.append({
+                'section_id': section_id,
+                'directed_edge_ids': arc_ids,
+                'occupying_trains': occupants if occupants is not None else [],
+                'status': 'OCCUPIED' if occupants and source_fresh else clear_status,
+            })
         return sections, complete

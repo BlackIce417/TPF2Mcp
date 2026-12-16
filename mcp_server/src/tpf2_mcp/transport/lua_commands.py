@@ -3,7 +3,7 @@ import time
 
 from tpf2_mcp.transport.bridge import BridgeError
 from tpf2_mcp.transport.loader_command_ipc import LoaderCommandTransport, command_opcode
-from tpf2_mcp.transport.loader_telemetry import read_json_channel, read_train_footprints
+from tpf2_mcp.transport.loader_telemetry import read_json_channel, read_train_footprint_header, read_train_footprints
 from tpf2_mcp.common.protocol import request
 
 
@@ -22,7 +22,10 @@ class LoaderLuaCommandClient:
         def reader(key):
             value = read_json_channel(key)
             if key == 'heartbeat.json':
-                frame = read_train_footprints()
+                try:
+                    frame = read_train_footprint_header()
+                except Exception:
+                    frame = read_train_footprints()
                 if (frame.get('source_status') == 'ENGINE_OBSERVED_DYNAMIC'
                     and isinstance(frame.get('session_id'), str)
                     and 0 <= time.time()-frame.get('generated_at', 0) <= 2):

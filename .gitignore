@@ -3,6 +3,8 @@ __pycache__/
 .venv/
 ui/rail-map/node_modules/
 ui/rail-map/dist/
+ui/frontend/node_modules/
+ui/frontend/dist/
 bridge/
 tpf2_mcp_state/
 local_config.lua
@@ -41,6 +43,8 @@ native/**/Release/
 *.dll.recipe
 *.vcxproj.FileListAbsolute.txt
 *.tmp
+*.temp.json
+*.temp.jsonl
 *.lock
 *.log
 *.sqlite

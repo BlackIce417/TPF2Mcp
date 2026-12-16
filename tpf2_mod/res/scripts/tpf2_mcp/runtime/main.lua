@@ -236,7 +236,7 @@ local function validate_command(command)
     if type(command.request_id) ~= "string" or command.request_id == "" then return false, "INVALID_REQUEST", "request_id must be a non-empty string" end
     if type(command.command) ~= "string" then return false, "INVALID_REQUEST", "command must be a string" end
     if type(command.params) ~= "table" then return false, "INVALID_REQUEST", "params must be an object" end
-    if command.command ~= "ping" and command.command ~= "get_control_state" and command.command ~= "get_game_state" and command.command ~= "get_towns" and command.command ~= "get_town" and command.command ~= "get_rail_network" and command.command ~= "get_operational_telemetry" and command.command ~= "get_line_demand" and command.command ~= "get_vehicle_dispatch_state" and command.command ~= "get_timetable_status" and command.command ~= "execute_operation" then return false, "UNKNOWN_COMMAND", command.command end
+    if command.command ~= "get_vehicle_management" and command.command ~= "ping" and command.command ~= "get_control_state" and command.command ~= "get_game_state" and command.command ~= "get_towns" and command.command ~= "get_town" and command.command ~= "get_rail_network" and command.command ~= "get_operational_telemetry" and command.command ~= "get_line_demand" and command.command ~= "get_vehicle_dispatch_state" and command.command ~= "get_timetable_status" and command.command ~= "execute_operation" then return false, "UNKNOWN_COMMAND", command.command end
     return true
 end
 
@@ -245,6 +245,13 @@ local function handle(command)
         return false, nil, { code = "SESSION_CHANGED", message = "Command belongs to another save session" }
     end
     if command.command == "ping" then return true, { message = "pong", snapshot_seq = sequence } end
+    if command.command == "get_vehicle_management" then
+        local ok,value=pcall(require("tpf2_mcp/operations/vehicle_management").read,command.params)
+        if not ok then return false,nil,{code="VEHICLE_MANAGEMENT_READ_FAILED",message=tostring(value)} end
+        value.session_id=require("tpf2_mcp/collectors/operational_telemetry").session_id()
+        value.observed_at=now()
+        return true,value
+    end
     if command.command == "get_control_state" then
         local params = command.params
         local value = { observed_at = now(), session_id = require("tpf2_mcp/collectors/operational_telemetry").session_id(), direction_control_protocol = 1 }
@@ -471,12 +478,18 @@ local function report_train_binary_if_due()
 end
 
 local function report_train_identities_if_due()
-    local updates = interval_updates(config.train_identity_report_interval_updates, 25)
-    if updates == 0 then return end
-    if last_train_identity_update and update_count - last_train_identity_update < updates then return end
+    local batch_interval = interval_updates(config.train_identity_batch_interval_updates, 5)
+    local reconcile_updates = interval_updates(config.train_identity_report_interval_updates, 25)
+    if reconcile_updates == 0 then return end
+    if last_train_identity_update and update_count - last_train_identity_update < batch_interval then return end
     last_train_identity_update = update_count
-    local ok, err = write_json("train-identities.json", train_telemetry.identities())
-    if not ok then log("WARN", "cannot publish train identities: " .. tostring(err)) end
+    local payload, changed = train_telemetry.identities_if_changed(update_count, 16, reconcile_updates)
+    if not changed or not payload then return end
+    local ok, err = write_json("train-identities.json", payload)
+    if not ok then
+        train_telemetry.mark_identities_dirty()
+        log("WARN", "cannot publish train identities: " .. tostring(err))
+    end
 end
 
 function M.start()
@@ -582,6 +595,8 @@ end
 function M.save() return operations.save_state() end
 function M.load(value)
     require("tpf2_mcp/collectors/operational_telemetry").begin_session()
+    require("tpf2_mcp/operations/vehicle_management").reset_session()
+    train_telemetry.reset_identities_cache()
     state.reset_session()
     last_request_id, sequence, update_count = nil, 0, 0
     last_footprint_update, last_position_update, last_train_binary_update, last_train_identity_update = nil, nil, nil, nil
@@ -652,6 +667,9 @@ function M.tick()
             elseif request_id ~= last_request_id then
                 last_request_id = request_id
                 local ok, result, err = handle(command)
+                if ok and command.command == "execute_operation" then
+                    train_telemetry.mark_identities_dirty()
+                end
                 local written, write_err = write_response(request_id, ok, result, err)
                 if not written then error(tostring(write_err)) end
             else

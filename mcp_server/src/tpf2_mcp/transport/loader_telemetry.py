@@ -161,6 +161,20 @@ class TrainIdentity:
     line_id: int | None
 
 
+@dataclass(frozen=True)
+class ChannelVersion:
+    """Lightweight shared-memory channel version metadata (no payload read)."""
+    process_id: int
+    generation: int
+    publish_count: int
+    capacity: int
+    mapping_name: str
+
+    @property
+    def token(self) -> tuple[int, int, int]:
+        return (self.process_id, self.generation, self.publish_count)
+
+
 def parse_train_identities(data: bytes) -> tuple[TrainIdentity, ...]:
     value = json.loads(data.decode("utf-8"))
     if not isinstance(value, dict) or value.get("schema_version") != 1:
@@ -222,88 +236,123 @@ def parse_train_frame(data: bytes) -> TrainTelemetryFrame:
     return TrainTelemetryFrame(header, trains, parts, passengers, freight)
 
 
-def _read_bus_payload(key: str) -> bytes:
+_BUS_KERNEL = None
+
+
+def _bus_kernel32():
+    global _BUS_KERNEL
+    if _BUS_KERNEL is None:
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenFileMappingW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel.OpenFileMappingW.restype = wintypes.HANDLE
+        kernel.MapViewOfFile.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t)
+        kernel.MapViewOfFile.restype = ctypes.c_void_p
+        kernel.UnmapViewOfFile.argtypes = (ctypes.c_void_p,)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        _BUS_KERNEL = kernel
+    return _BUS_KERNEL
+
+
+class _ControlEntry(ctypes.Structure):
+    _fields_ = [("key", ctypes.c_char * 96), ("mapping_name", ctypes.c_wchar * 128),
+                ("capacity", ctypes.c_uint32), ("generation", ctypes.c_uint32),
+                ("publish_count", ctypes.c_uint64)]
+
+
+class _ControlBlock(ctypes.Structure):
+    _fields_ = [("magic", ctypes.c_uint32), ("abi_version", ctypes.c_uint32),
+                ("process_id", ctypes.c_uint32), ("entry_count", ctypes.c_uint32),
+                ("sequence", ctypes.c_int64), ("entries", _ControlEntry * 64)]
+
+
+class _ValueHeader(ctypes.Structure):
+    _fields_ = [("magic", ctypes.c_uint32), ("abi_version", ctypes.c_uint32),
+                ("capacity", ctypes.c_uint32), ("active_buffer", ctypes.c_long),
+                ("sequence", ctypes.c_int64 * 2), ("length", ctypes.c_uint32 * 2),
+                ("reserved", ctypes.c_uint32 * 2), ("timestamp_qpc", ctypes.c_uint64 * 2)]
+
+
+def _open_readonly_mapping(name: str, size: int):
+    kernel = _bus_kernel32()
+    handle = kernel.OpenFileMappingW(0x0004, False, name)
+    if not handle:
+        raise FileNotFoundError(ctypes.get_last_error(), f"shared mapping not found: {name}")
+    view = kernel.MapViewOfFile(handle, 0x0004, 0, 0, size)
+    if not view:
+        error = ctypes.get_last_error()
+        kernel.CloseHandle(handle)
+        raise OSError(error, f"cannot map shared memory: {name}")
+    return kernel, handle, view
+
+
+def read_bus_channel_versions(keys=None) -> dict[str, ChannelVersion]:
+    """Read lightweight channel version metadata from ControlBlock without copying payloads."""
     if os.name != "nt":
         raise OSError("tpf2_loader shared memory is only available on Windows")
-    from ctypes import wintypes
-
-    class ControlEntry(ctypes.Structure):
-        _fields_ = [("key", ctypes.c_char * 96), ("mapping_name", ctypes.c_wchar * 128),
-                    ("capacity", ctypes.c_uint32), ("generation", ctypes.c_uint32),
-                    ("publish_count", ctypes.c_uint64)]
-
-    class ControlBlock(ctypes.Structure):
-        _fields_ = [("magic", ctypes.c_uint32), ("abi_version", ctypes.c_uint32),
-                    ("process_id", ctypes.c_uint32), ("entry_count", ctypes.c_uint32),
-                    ("sequence", ctypes.c_int64), ("entries", ControlEntry * 64)]
-
-    class ValueHeader(ctypes.Structure):
-        _fields_ = [("magic", ctypes.c_uint32), ("abi_version", ctypes.c_uint32),
-                    ("capacity", ctypes.c_uint32), ("active_buffer", ctypes.c_long),
-                    ("sequence", ctypes.c_int64 * 2), ("length", ctypes.c_uint32 * 2),
-                    ("reserved", ctypes.c_uint32 * 2), ("timestamp_qpc", ctypes.c_uint64 * 2)]
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenFileMappingW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
-    kernel.OpenFileMappingW.restype = wintypes.HANDLE
-    kernel.MapViewOfFile.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t)
-    kernel.MapViewOfFile.restype = ctypes.c_void_p
-    kernel.UnmapViewOfFile.argtypes = (ctypes.c_void_p,)
-    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    file_map_read = 0x0004
-
-    def mapping_bytes(name: str, size: int):
-        handle = kernel.OpenFileMappingW(file_map_read, False, name)
-        if not handle:
-            raise FileNotFoundError(ctypes.get_last_error(), f"shared mapping not found: {name}")
-        view = kernel.MapViewOfFile(handle, file_map_read, 0, 0, size)
-        if not view:
-            error = ctypes.get_last_error(); kernel.CloseHandle(handle)
-            raise OSError(error, f"cannot map shared memory: {name}")
-        return handle, view
-
-    handle, view = mapping_bytes(CONTROL_MAPPING_NAME, ctypes.sizeof(ControlBlock))
+    wanted = set(keys) if keys is not None else None
+    kernel, handle, view = _open_readonly_mapping(CONTROL_MAPPING_NAME, ctypes.sizeof(_ControlBlock))
     try:
-        descriptor = None
         for _ in range(8):
             first = ctypes.c_int64.from_address(view + 16).value
             if first & 1:
                 continue
-            snapshot = ctypes.string_at(view, ctypes.sizeof(ControlBlock))
+            snapshot = ctypes.string_at(view, ctypes.sizeof(_ControlBlock))
             second = ctypes.c_int64.from_address(view + 16).value
             if first != second or second & 1:
                 continue
-            control = ControlBlock.from_buffer_copy(snapshot)
+            control = _ControlBlock.from_buffer_copy(snapshot)
+            pid = int(control.process_id)
+            found: dict[str, ChannelVersion] = {}
             for entry in control.entries[:min(control.entry_count, 64)]:
-                if bytes(entry.key).split(b"\0", 1)[0].decode("utf-8") == key:
-                    descriptor = (entry.mapping_name, entry.capacity)
-                    break
-            if descriptor:
-                break
-        if descriptor is None:
-            raise KeyError(f"loader channel is not published: {key}")
+                name = bytes(entry.key).split(b"\0", 1)[0].decode("utf-8", errors="ignore")
+                if not name:
+                    continue
+                if wanted is not None and name not in wanted:
+                    continue
+                found[name] = ChannelVersion(
+                    process_id=pid,
+                    generation=int(entry.generation),
+                    publish_count=int(entry.publish_count),
+                    capacity=int(entry.capacity),
+                    mapping_name=str(entry.mapping_name),
+                )
+            return found
+        raise RuntimeError("loader control block changed continuously while reading")
     finally:
-        kernel.UnmapViewOfFile(view); kernel.CloseHandle(handle)
+        kernel.UnmapViewOfFile(view)
+        kernel.CloseHandle(handle)
 
-    mapping_name, capacity = descriptor
-    total = ctypes.sizeof(ValueHeader) + capacity * 2
-    handle, view = mapping_bytes(mapping_name, total)
+
+def _read_bus_payload_with_version(key: str) -> tuple[bytes, ChannelVersion]:
+    versions = read_bus_channel_versions((key,))
+    ver = versions.get(key)
+    if ver is None:
+        raise KeyError(f"loader channel is not published: {key}")
+    total = ctypes.sizeof(_ValueHeader) + ver.capacity * 2
+    kernel, handle, view = _open_readonly_mapping(ver.mapping_name, total)
     try:
         for _ in range(16):
-            header = ValueHeader.from_buffer_copy(ctypes.string_at(view, ctypes.sizeof(ValueHeader)))
+            header = _ValueHeader.from_buffer_copy(ctypes.string_at(view, ctypes.sizeof(_ValueHeader)))
             active = header.active_buffer
             if active not in (0, 1) or header.sequence[active] & 1:
                 continue
             length = header.length[active]
-            if length > capacity:
+            if length > ver.capacity:
                 raise ValueError("loader channel length exceeds capacity")
-            payload = ctypes.string_at(view + ctypes.sizeof(ValueHeader) + active * capacity, length)
-            after = ValueHeader.from_buffer_copy(ctypes.string_at(view, ctypes.sizeof(ValueHeader)))
+            payload = ctypes.string_at(view + ctypes.sizeof(_ValueHeader) + active * ver.capacity, length)
+            after = _ValueHeader.from_buffer_copy(ctypes.string_at(view, ctypes.sizeof(_ValueHeader)))
             if after.active_buffer == active and after.sequence[active] == header.sequence[active] and not after.sequence[active] & 1:
-                return payload
+                return payload, ver
         raise RuntimeError("loader channel changed continuously while reading")
     finally:
-        kernel.UnmapViewOfFile(view); kernel.CloseHandle(handle)
+        kernel.UnmapViewOfFile(view)
+        kernel.CloseHandle(handle)
+
+
+def _read_bus_payload(key: str) -> bytes:
+    payload, _ = _read_bus_payload_with_version(key)
+    return payload
 
 
 def read_train_frame() -> TrainTelemetryFrame:
@@ -329,4 +378,45 @@ def read_json_channel(key: str) -> dict:
 def read_train_footprints() -> dict:
     """Read the route-window/envelope payload used to scope train controls."""
     return read_json_channel(TRAIN_FOOTPRINT_CHANNEL_KEY)
+
+
+def read_train_footprint_header() -> dict:
+    """Read only the small JSON header of train_footprints without parsing the 800KB+ vehicles array."""
+    versions = read_bus_channel_versions((TRAIN_FOOTPRINT_CHANNEL_KEY,))
+    ver = versions.get(TRAIN_FOOTPRINT_CHANNEL_KEY)
+    if ver is None:
+        raise KeyError(f"loader channel is not published: {TRAIN_FOOTPRINT_CHANNEL_KEY}")
+    total = ctypes.sizeof(_ValueHeader) + ver.capacity * 2
+    kernel, handle, view = _open_readonly_mapping(ver.mapping_name, total)
+    try:
+        prefix = None
+        for _ in range(16):
+            header = _ValueHeader.from_buffer_copy(ctypes.string_at(view, ctypes.sizeof(_ValueHeader)))
+            active = header.active_buffer
+            if active not in (0, 1) or header.sequence[active] & 1:
+                continue
+            length = header.length[active]
+            if length > ver.capacity:
+                raise ValueError("loader channel length exceeds capacity")
+            head_len = min(length, 1024)
+            raw = ctypes.string_at(view + ctypes.sizeof(_ValueHeader) + active * ver.capacity, head_len)
+            after = _ValueHeader.from_buffer_copy(ctypes.string_at(view, ctypes.sizeof(_ValueHeader)))
+            if after.active_buffer == active and after.sequence[active] == header.sequence[active] and not after.sequence[active] & 1:
+                prefix = raw
+                break
+        if prefix is None:
+            raise RuntimeError("loader channel changed continuously while reading")
+    finally:
+        kernel.UnmapViewOfFile(view)
+        kernel.CloseHandle(handle)
+    text = prefix.decode("utf-8", errors="ignore")
+    marker = text.find(',"vehicles":')
+    if marker > 0:
+        try:
+            parsed = json.loads(text[:marker] + "}")
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return read_train_footprints()
 
