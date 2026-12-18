@@ -147,8 +147,11 @@
 
 ### 1. 安装 Mod 与 Python 依赖
 
-1. 将发布包 `tpf2mcp_1.zip` 解压至游戏 `mods/` 目录，在游戏内启用 `tpf2mcp` Mod 并载入存档。
-2. 准备 Python 3.11+ 环境并安装依赖：
+1. **获取 Mod**（任选其一）：
+   - **Steam 创意工坊**：本 Mod 已同步发布至 Transport Fever 2 创意工坊，可直接搜索 `tpf2mcp` 订阅；
+   - **GitHub Release**：下载发布包 `tpf2mcp_1-release.zip` 解压至游戏 `mods/` 目录。
+2. 在游戏内启用 `tpf2mcp` Mod 并载入存档。
+3. 准备 Python 3.11+ 环境并安装依赖：
 
    ```powershell
    pip install -r mcp_server/requirements.txt
