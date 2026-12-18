@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { generateTimetablePlan, getTimetablePlan } from '../api/timetable.js';
 import { getLineColor } from '../maps/line-palette.js';
+import { t } from '../i18n/index.js';
 
 const plan = ref(null);
 const viewMode = ref('corridor');
@@ -47,8 +48,13 @@ function jumpToLine(lineId) {
   viewMode.value = 'line';
 }
 
-const serviceLabel = kind => ({ PASSENGER: '客运', FREIGHT: '货运', MIXED: '混合' }[kind] || '未知');
-const platformLabel = status => ({ VERIFIED_FIT: '满足', TOO_SHORT: '过短', UNKNOWN: '待核验' }[status] || '待核验');
+const serviceLabel = kind => t({ PASSENGER: 'svcPassenger', FREIGHT: 'svcFreight', MIXED: 'svcMixed' }[kind] || 'svcUnknown');
+const platformLabel = status => t({ VERIFIED_FIT: 'platFit', TOO_SHORT: 'platTooShort', UNKNOWN: 'platUnknown' }[status] || 'platUnknown');
+const planSourceLabel = src => t({
+  CR_PERIODIC_TIMETABLE: 'srcCr',
+  OFFLINE_PREVIEW: 'srcOffline',
+  SAVED_PLAN: 'srcSaved',
+}[src] || 'srcPreview');
 
 function formatClock(seconds) {
   if (!Number.isFinite(seconds)) return '—';
@@ -136,12 +142,12 @@ const diagram = computed(() => {
       const d = tr.points
         .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${xOf(pt.t).toFixed(1)} ${yOfDist(pt.distance_m).toFixed(1)}`)
         .join(' ');
-      const suffix = tr.has_divergent_path ? ' · 异径路班次' : '';
+      const suffix = tr.has_divergent_path ? ` · ${t('divergentPath')}` : '';
       paths.push({
         key: tr.key,
         d,
         color,
-        title: `${line.line_name} · 班次 #${tr.trip_index} · 周期 ${tr.cycle_index >= 0 ? `+${tr.cycle_index}` : tr.cycle_index}${suffix}`,
+        title: `${line.line_name} · ${t('tripIndexLabel', { n: tr.trip_index })} · ${t('cycleLabel')} ${tr.cycle_index >= 0 ? `+${tr.cycle_index}` : tr.cycle_index}${suffix}`,
       });
     }
   } else {
@@ -214,14 +220,14 @@ const corridorDiagram = computed(() => {
         .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${xOf(pt.t).toFixed(1)} ${yOfDist(pt.distance_m).toFixed(1)}`)
         .join(' ');
       const dirText = seg.direction_label
-        || (seg.kind === 'TURNAROUND' ? '折返停站' : seg.direction > 0 ? '正向' : seg.direction < 0 ? '反向' : '多向');
+        || (seg.kind === 'TURNAROUND' ? t('dirTurnaround') : seg.direction > 0 ? t('dirFwd') : seg.direction < 0 ? t('dirRev') : t('dirMulti'));
       paths.push({
         key: seg.key || tr.key,
         d,
         color,
         kind: seg.kind || 'RUN',
         direction: seg.direction ?? 0,
-        lineName: `${tr.line_name} · ${dirText} · 周期 ${tr.cycle_index >= 0 ? `+${tr.cycle_index}` : tr.cycle_index}`,
+        lineName: `${tr.line_name} · ${dirText} · ${t('cycleLabel')} ${tr.cycle_index >= 0 ? `+${tr.cycle_index}` : tr.cycle_index}`,
       });
     }
   }
@@ -250,7 +256,7 @@ async function load() {
     }
   } catch (e) {
     if (controller === current) {
-      error.value = e.name === 'AbortError' ? '运行图读取超时，请检查后端 API 服务。' : e.message;
+      error.value = e.name === 'AbortError' ? t('ttTimeout') : e.message;
     }
   } finally {
     clearTimeout(timer);
@@ -275,7 +281,7 @@ async function generate() {
     viewMode.value = corridors.value.length ? 'corridor' : 'line';
   } catch (e) {
     if (controller === current) {
-      error.value = e.name === 'AbortError' ? '运行图生成超时，请确认游戏已进入存档且路网规模正常。' : e.message;
+      error.value = e.name === 'AbortError' ? t('ttGenTimeout') : e.message;
     }
   } finally {
     clearTimeout(timer);
@@ -303,41 +309,41 @@ onBeforeUnmount(() => {
   <section id="timetable-view" class="tt-page">
     <div class="tt-heading">
       <div>
-        <h1>运行图</h1>
+        <h1>{{ t('ttTitle') }}</h1>
         <p class="tt-sub">
           <template v-if="plan">
-            已规划 {{ plan.counts?.planned_lines ?? lines.length }} 条交路
-            <template v-if="corridors.length"> · {{ corridors.length }} 个物理共线区间</template>
-            <template v-if="plan.plan_period_seconds"> · 计划周期 {{ Math.round(plan.plan_period_seconds / 60) }} 分</template> ·
-            来源：{{ plan.plan_source === 'CR_PERIODIC_TIMETABLE' ? 'MCP 实控运行图' : plan.plan_source === 'OFFLINE_PREVIEW' ? '离线预览' : plan.plan_source === 'SAVED_PLAN' ? '已保存计划' : '实时只读预览' }}
+            {{ t('ttSubLines', { n: plan.counts?.planned_lines ?? lines.length }) }}
+            <template v-if="corridors.length"> · {{ t('ttSubCorridors', { n: corridors.length }) }}</template>
+            <template v-if="plan.plan_period_seconds"> · {{ t('ttSubPeriod', { m: Math.round(plan.plan_period_seconds / 60) }) }}</template> ·
+            {{ t('ttSubSource', { src: planSourceLabel(plan.plan_source) }) }}
           </template>
-          <template v-else>读取后端运行图计划</template>
+          <template v-else>{{ t('ttSubInit') }}</template>
         </p>
       </div>
       <div class="tt-head-actions">
-        <div class="tt-mode-switch" role="group" aria-label="展示时间窗口">
+        <div class="tt-mode-switch" role="group" aria-label="Time window">
           <button
             v-for="mins in WINDOW_OPTIONS"
             :key="mins"
             :class="{ active: windowMinutes === mins }"
             @click="setWindowMinutes(mins)"
           >
-            {{ mins }}分
+            {{ t('winUnit', { m: mins }) }}
           </button>
         </div>
         <div v-if="corridors.length" class="tt-mode-switch" role="tablist">
           <button role="tab" :aria-selected="viewMode === 'corridor'" :class="{ active: viewMode === 'corridor' }" @click="viewMode = 'corridor'">
-            区间视图
+            {{ t('modeCorridor') }}
           </button>
           <button role="tab" :aria-selected="viewMode === 'line'" :class="{ active: viewMode === 'line' }" @click="viewMode = 'line'">
-            交路视图
+            {{ t('modeLine') }}
           </button>
         </div>
         <button id="timetable-generate" class="tt-btn btn-primary-soft" :disabled="loading || generating" @click="generate">
-          {{ generating ? '排图计算中…' : '重新排图' }}
+          {{ generating ? t('replanBusy') : t('replanBtn') }}
         </button>
         <button id="timetable-reload" class="tt-btn" :disabled="loading || generating" @click="load">
-          {{ loading && !generating ? '读取中…' : '刷新运行图' }}
+          {{ loading && !generating ? t('topoLoadingBtn') : t('refreshTtBtn') }}
         </button>
       </div>
     </div>
@@ -346,20 +352,20 @@ onBeforeUnmount(() => {
       <span>{{ error }}</span>
       <div class="notice-actions">
         <button class="btn-primary-soft" :disabled="generating" @click="generate">
-          {{ generating ? '排图计算中…' : '为当前会话排图' }}
+          {{ generating ? t('replanBusy') : t('replanForSession') }}
         </button>
-        <button :disabled="loading || generating" @click="load">重试</button>
+        <button :disabled="loading || generating" @click="load">{{ t('topoRetry') }}</button>
       </div>
     </div>
 
     <div v-if="viewMode === 'corridor' && corridors.length" class="tt-layout">
       <aside id="timetable-corridor-sidebar" class="app-sidebar app-sidebar-l tt-sidebar">
-        <h2>共线区间 ({{ filteredCorridors.length }})</h2>
+        <h2>{{ t('corridorListTitle', { n: filteredCorridors.length }) }}</h2>
         <input
           v-model="lineQuery"
           type="search"
-          placeholder="搜索区间或线路…"
-          aria-label="搜索共线区间"
+          :placeholder="t('searchCorridor')"
+          :aria-label="t('searchCorridor')"
         >
         <div class="tt-line-list">
           <button
@@ -369,7 +375,7 @@ onBeforeUnmount(() => {
             @click="selectedCorridorId = c.corridor_id"
           >
             <span>{{ c.name }}</span>
-            <small>{{ c.line_count }} 线 · {{ c.station_count }} 站</small>
+            <small>{{ t('corridorLineStops', { lines: c.line_count, stops: c.station_count }) }}</small>
           </button>
         </div>
       </aside>
@@ -377,11 +383,13 @@ onBeforeUnmount(() => {
       <div v-if="currentCorridor" class="tt-main">
         <div class="tt-corridor-legend panel">
           <div class="corridor-title-bar">
-            <strong>{{ currentCorridor.name }} 共线区间运行图（{{ formatKm(currentCorridor.total_distance_m) }}）</strong>
+            <strong>{{ t('corridorChartTitle', { name: currentCorridor.name, km: formatKm(currentCorridor.total_distance_m) }) }}</strong>
             <span class="corridor-meta">
-              展示窗口 {{ formatClock(currentCorridor.period_seconds) }} ·
-              计划周期 {{ formatClock(currentCorridor.plan_period_seconds || 7200) }} ·
-              纵轴：{{ corridorDiagram?.useMileage ? '实际累计轨距里程' : '示意纵轴' }}
+              {{ t('corridorMeta', {
+                win: formatClock(currentCorridor.period_seconds),
+                period: formatClock(currentCorridor.plan_period_seconds || 7200),
+                axis: corridorDiagram?.useMileage ? t('axisMileage') : t('axisSchematic'),
+              }) }}
             </span>
           </div>
           <div class="corridor-chips">
@@ -393,7 +401,7 @@ onBeforeUnmount(() => {
             >
               <span class="corridor-dot" :style="{ background: getLineColor({ entity_id: m.line_id }).hex }"></span>
               <span>{{ m.line_name }}</span>
-              <small>{{ m.vehicle_count }} 车 / {{ Math.round(m.headway_seconds / 60) }} 分</small>
+              <small>{{ t('chipTrainHeadway', { n: m.vehicle_count, m: Math.round(m.headway_seconds / 60) }) }}</small>
             </button>
           </div>
         </div>
@@ -482,13 +490,13 @@ onBeforeUnmount(() => {
 
     <div v-else-if="lines.length" class="tt-layout">
       <aside id="timetable-sidebar" class="app-sidebar app-sidebar-l tt-sidebar">
-        <h2>线路列表 ({{ filteredLines.length }})</h2>
+        <h2>{{ t('lineListTitle', { n: filteredLines.length }) }}</h2>
         <input
           id="timetable-line-search"
           v-model="lineQuery"
           type="search"
-          placeholder="搜索线路"
-          aria-label="搜索运行图线路"
+          :placeholder="t('searchLineSimple')"
+          :aria-label="t('searchLineSimple')"
         >
         <div class="tt-line-list">
           <button
@@ -498,7 +506,7 @@ onBeforeUnmount(() => {
             @click="selectedLineId = item.line_id"
           >
             <span>{{ item.line_name }}</span>
-            <small>{{ item.vehicle_count }} 车 · {{ Math.round(item.headway_seconds) }}s</small>
+            <small>{{ t('lineTrainsHeadway', { n: item.vehicle_count, s: Math.round(item.headway_seconds) }) }}</small>
           </button>
         </div>
       </aside>
@@ -506,19 +514,19 @@ onBeforeUnmount(() => {
       <div v-if="currentLine" id="timetable-main" class="tt-main">
         <div class="tt-kpis">
           <div class="kpi-card">
-            <span class="kpi-label">线路 / 类型</span>
+            <span class="kpi-label">{{ t('kpiLineType') }}</span>
             <strong>{{ currentLine.line_name }}</strong>
-            <small>{{ serviceLabel(currentLine.service_class) }} · 站台 {{ platformLabel(currentLine.platform_feasibility?.status) }}</small>
+            <small>{{ serviceLabel(currentLine.service_class) }} · {{ t('kpiPlatform', { status: platformLabel(currentLine.platform_feasibility?.status) }) }}</small>
           </div>
           <div class="kpi-card">
-            <span class="kpi-label">周期 / 间隔</span>
+            <span class="kpi-label">{{ t('kpiCycleHeadway') }}</span>
             <strong>{{ formatClock(currentLine.cycle_seconds) }}</strong>
-            <small>{{ currentLine.vehicle_count }} 列 · 均间隔 {{ formatClock(currentLine.headway_seconds) }}</small>
+            <small>{{ t('kpiTrainsAvg', { n: currentLine.vehicle_count, hw: formatClock(currentLine.headway_seconds) }) }}</small>
           </div>
           <div class="kpi-card">
-            <span class="kpi-label">计划速度 / 相位</span>
+            <span class="kpi-label">{{ t('kpiSpeedPhase') }}</span>
             <strong>{{ currentLine.speed_class_kmh ?? '—' }} km/h</strong>
-            <small>相位偏移 {{ currentLine.global_phase_shift_seconds ?? 0 }}s</small>
+            <small>{{ t('kpiPhaseShift', { s: currentLine.global_phase_shift_seconds ?? 0 }) }}</small>
           </div>
         </div>
 
@@ -592,16 +600,16 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="panel tt-table-panel">
-          <h3>停站时刻模板（相对周期起点）</h3>
+          <h3>{{ t('stopTableTitle') }}</h3>
           <table class="tt-table">
             <thead>
               <tr>
-                <th>序号</th>
-                <th>车站</th>
-                <th>计划到达</th>
-                <th>计划发车</th>
-                <th>停站时长</th>
-                <th>下区间运行</th>
+                <th>{{ t('colIdx') }}</th>
+                <th>{{ t('colStation') }}</th>
+                <th>{{ t('colArr') }}</th>
+                <th>{{ t('colDep') }}</th>
+                <th>{{ t('colDwell') }}</th>
+                <th>{{ t('colNextRun') }}</th>
               </tr>
             </thead>
             <tbody>

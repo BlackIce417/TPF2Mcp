@@ -1,5 +1,7 @@
 # TPF2 MCP
 
+简体中文 | [English](README.en.md)
+
 面向 [Transport Fever 2](https://www.transportfever2.com/) 的本地 MCP（Model Context Protocol）服务端与铁路调度可视化工作台。
 
 项目由四部分构成：游戏内 Lua Mod、原生共享内存与遥测控制组件（`tpf2_loader.dll` / `tpf2_control.dll`）、Python MCP Server（Streamable HTTP / stdio），以及 Vue 3 + FastAPI 本地调度台。支持向 AI 客户端提供有向铁路拓扑、5 Hz 原生列车遥测、分层周期运行图规划、单站实时调度控制及机车车辆编组管理。

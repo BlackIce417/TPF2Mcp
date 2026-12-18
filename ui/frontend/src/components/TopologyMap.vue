@@ -3,6 +3,7 @@ import { computed, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vu
 import { getBlockPosts, getNetwork, renameBlockPost } from '../api/network.js';
 import { createTopologyRenderer } from '../maps/topology-renderer.js';
 import { getLineColor } from '../maps/line-palette.js';
+import { t } from '../i18n/index.js';
 
 const host = ref(null);
 const network = shallowRef(null);
@@ -216,10 +217,10 @@ async function saveBlockPostName(reset = false) {
       blockPosts.value = blockPosts.value.map(bp => (bp.id === updated.id ? updated : bp));
       blockPost.value = updated;
       blockPostNameDraft.value = updated.custom_name || updated.display_name || '';
-      blockPostNotice.value = reset ? '已恢复自动命名' : '已保存到独立别名表（重导路网不覆盖）';
+      blockPostNotice.value = reset ? t('bpResetDone') : t('bpSavedDone');
     }
   } catch (e) {
-    blockPostNotice.value = e.message || '保存失败';
+    blockPostNotice.value = e.message || t('bpSaveFailed');
   } finally {
     blockPostSaving.value = false;
   }
@@ -265,7 +266,7 @@ async function load() {
     ]);
     if (controller !== current) return;
     if (!n.bounds || !n.stations || !n.physical_overview_segments) {
-      throw Error('尚无可用路网，请先生成路网数据');
+      throw Error(t('topoUnavailable'));
     }
     network.value = n;
     blockPosts.value = bpRes?.items || [];
@@ -276,7 +277,7 @@ async function load() {
     renderer.setShowRouteColors?.(routeColors.value);
   } catch (e) {
     if (controller === current) {
-      error.value = e.name === 'AbortError' ? '路网读取超时，请检查后端服务。' : e.message;
+      error.value = e.name === 'AbortError' ? t('topoTimeout') : e.message;
     }
   } finally {
     clearTimeout(timer);
@@ -301,14 +302,12 @@ onBeforeUnmount(() => {
   <section id="topology-panel" class="topology-panel">
     <div class="topology-heading">
       <div class="topology-title-row">
-        <h1>全路网拓扑</h1>
+        <h1>{{ t('topoTitle') }}</h1>
         <p v-if="network">
-          {{ network.counts?.stations ?? network.stations.length }} 座车站 ·
-          {{ blockPosts.length }} 处线路所 ·
-          {{ network.lines?.length ?? 0 }} 条线路
-          <span v-if="view.loadingTiles"> · 正在加载细瓦片…</span>
+          {{ t('topoSummary', { stations: network.counts?.stations ?? network.stations.length, blockPosts: blockPosts.length, lines: network.lines?.length ?? 0 }) }}
+          <span v-if="view.loadingTiles"> · {{ t('topoLoadingTiles') }}</span>
         </p>
-        <p v-else>正在加载路网</p>
+        <p v-else>{{ t('topoLoading') }}</p>
       </div>
       <div class="topology-actions">
         <button
@@ -317,7 +316,7 @@ onBeforeUnmount(() => {
           class="action-btn secondary"
           @click="clearSelection"
         >
-          清除选中
+          {{ t('topoClear') }}
         </button>
         <button
           id="topology-reload"
@@ -325,7 +324,7 @@ onBeforeUnmount(() => {
           :disabled="loading"
           @click="load"
         >
-          {{ loading ? '读取中…' : '重新加载' }}
+          {{ loading ? t('topoLoadingBtn') : t('topoReload') }}
         </button>
       </div>
     </div>
@@ -363,11 +362,11 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="map-legend" aria-label="图例">
-          <span class="legend-item"><i class="legend-line track"></i>股道</span>
-          <span class="legend-item"><i class="legend-line platform"></i>站台</span>
-          <span class="legend-item"><i class="legend-line bridge"></i>立交桥</span>
-          <span class="legend-item"><i class="legend-diamond"></i>线路所</span>
+        <div class="map-legend" aria-label="Legend">
+          <span class="legend-item"><i class="legend-line track"></i>{{ t('legendTrack') }}</span>
+          <span class="legend-item"><i class="legend-line platform"></i>{{ t('legendPlatform') }}</span>
+          <span class="legend-item"><i class="legend-line bridge"></i>{{ t('legendBridge') }}</span>
+          <span class="legend-item"><i class="legend-diamond"></i>{{ t('legendBlockPost') }}</span>
           <span v-if="line" class="legend-item legend-active">
             <i class="legend-dot" :style="{ background: selectedLineColor?.hex }"></i>
             {{ line.name }}
@@ -375,24 +374,24 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="loading || error" id="topology-message" class="topology-message" role="status">
-          {{ loading ? '正在加载完整路网…' : error }}
-          <button v-if="!loading" @click="load">重试</button>
+          {{ loading ? t('topoLoadingFull') : error }}
+          <button v-if="!loading" @click="load">{{ t('topoRetry') }}</button>
         </div>
 
         <div class="topology-tools">
-          <button aria-label="放大地图" @click="renderer?.zoom(1.5)">＋</button>
-          <button aria-label="缩小地图" @click="renderer?.zoom(1 / 1.5)">−</button>
-          <button @click="renderer?.fit()">全网</button>
-          <label><input v-model="labels" type="checkbox"> 车站</label>
-          <label><input v-model="showBlockPosts" type="checkbox"> 线路所</label>
-          <label><input v-model="routeColors" type="checkbox"> 线路着色</label>
+          <button :aria-label="t('zoomIn')" @click="renderer?.zoom(1.5)">＋</button>
+          <button :aria-label="t('zoomOut')" @click="renderer?.zoom(1 / 1.5)">−</button>
+          <button @click="renderer?.fit()">{{ t('fitAll') }}</button>
+          <label><input v-model="labels" type="checkbox"> {{ t('chkStations') }}</label>
+          <label><input v-model="showBlockPosts" type="checkbox"> {{ t('chkBlockPosts') }}</label>
+          <label><input v-model="routeColors" type="checkbox"> {{ t('chkRouteColors') }}</label>
         </div>
 
         <div class="topology-footer">
-          <span>拖动平移 · 滚轮缩放 · 点击车站/线路联动高亮 · Esc 清除选中</span>
+          <span>{{ t('footerHint') }}</span>
           <span class="mono-num">
             {{ view.scale ? `${Math.round(100 / view.scale).toLocaleString()} m / 100 px` : '' }}
-            <template v-if="labels && network"> · 显示 {{ markers.length }}/{{ network.stations.length }} 站</template>
+            <template v-if="labels && network"> · {{ t('footerVisibleStations', { visible: markers.length, total: network.stations.length }) }}</template>
           </span>
         </div>
       </div>
@@ -404,7 +403,7 @@ onBeforeUnmount(() => {
               <span class="route-dot" :style="{ background: selectedLineColor?.hex }"></span>
               {{ line.name }}
             </h3>
-            <span class="detail-meta mono-num">{{ uniqueStationCount(line) }} 站</span>
+            <span class="detail-meta mono-num">{{ t('unitStops', { n: uniqueStationCount(line) }) }}</span>
           </div>
           <div class="detail-chips">
             <button
@@ -422,10 +421,10 @@ onBeforeUnmount(() => {
         <div v-if="station" id="topology-station-details" class="station-details">
           <div class="detail-header">
             <h3>{{ station.name }}</h3>
-            <span class="detail-meta mono-num">{{ station.terminals?.length ?? 0 }} 个站台</span>
+            <span class="detail-meta mono-num">{{ t('unitPlatforms', { n: station.terminals?.length ?? 0 }) }}</span>
           </div>
-          <p v-if="stationLines.length" class="detail-sub">经停线路（{{ stationLines.length }}）：</p>
-          <p v-else class="detail-sub">暂无经停线路记录</p>
+          <p v-if="stationLines.length" class="detail-sub">{{ t('stationLinesCount', { n: stationLines.length }) }}</p>
+          <p v-else class="detail-sub">{{ t('stationNoLines') }}</p>
           <div v-if="stationLines.length" class="detail-chips">
             <button
               v-for="l in stationLines"
@@ -450,31 +449,31 @@ onBeforeUnmount(() => {
               <span class="blockpost-diamond"></span>
               {{ blockPost.display_name }}
             </h3>
-            <span class="detail-meta mono-num">{{ blockPost.switch_count }} 岔 · {{ blockPost.port_count }} 口</span>
+            <span class="detail-meta mono-num">{{ t('bpMeta', { sw: blockPost.switch_count, ports: blockPost.port_count }) }}</span>
           </div>
           <p class="detail-sub">
-            自动名：{{ blockPost.auto_name }}
-            <template v-if="blockPost.connections?.length"> · 连接：{{ blockPost.connections.join(' / ') }}</template>
+            {{ t('bpAutoName', { name: blockPost.auto_name }) }}
+            <template v-if="blockPost.connections?.length"> · {{ t('bpConnections', { list: blockPost.connections.join(' / ') }) }}</template>
           </p>
           <div class="rename-row">
             <input
               v-model="blockPostNameDraft"
               type="text"
               maxlength="64"
-              placeholder="输入自定义线路所名称（如 丹水池线路所）"
+              :placeholder="t('bpPlaceholder')"
               @keyup.enter="saveBlockPostName(false)"
             >
             <button class="rename-save-btn" :disabled="blockPostSaving" @click="saveBlockPostName(false)">
-              {{ blockPostSaving ? '保存中' : '保存' }}
+              {{ blockPostSaving ? t('bpSaving') : t('bpSave') }}
             </button>
             <button
               v-if="blockPost.custom_name"
               class="rename-reset-btn"
               :disabled="blockPostSaving"
-              title="恢复自动命名"
+              :title="t('bpResetTitle')"
               @click="saveBlockPostName(true)"
             >
-              重置
+              {{ t('bpReset') }}
             </button>
           </div>
           <p v-if="blockPostNotice" class="rename-notice">{{ blockPostNotice }}</p>
@@ -487,7 +486,7 @@ onBeforeUnmount(() => {
             :class="{ active: activeTab === 'lines' }"
             @click="activeTab = 'lines'"
           >
-            线路 <span class="tab-count mono-num">{{ filteredLines.length }}</span>
+            {{ t('tabLines') }} <span class="tab-count mono-num">{{ filteredLines.length }}</span>
           </button>
           <button
             role="tab"
@@ -495,7 +494,7 @@ onBeforeUnmount(() => {
             :class="{ active: activeTab === 'stations' }"
             @click="activeTab = 'stations'"
           >
-            车站 <span class="tab-count mono-num">{{ filteredStations.length }}</span>
+            {{ t('tabStations') }} <span class="tab-count mono-num">{{ filteredStations.length }}</span>
           </button>
           <button
             role="tab"
@@ -503,7 +502,7 @@ onBeforeUnmount(() => {
             :class="{ active: activeTab === 'blockposts' }"
             @click="activeTab = 'blockposts'"
           >
-            线路所 <span class="tab-count mono-num">{{ filteredBlockPosts.length }}</span>
+            {{ t('tabBlockPosts') }} <span class="tab-count mono-num">{{ filteredBlockPosts.length }}</span>
           </button>
         </div>
 
@@ -512,8 +511,8 @@ onBeforeUnmount(() => {
             id="topology-line-search"
             v-model="lineQuery"
             type="search"
-            placeholder="搜索线路名称或起讫站…"
-            aria-label="搜索线路"
+            :placeholder="t('searchLines')"
+            :aria-label="t('searchLines')"
           >
           <div class="topology-lines">
             <button
@@ -531,9 +530,9 @@ onBeforeUnmount(() => {
                 <span class="route-dot" :style="{ background: getLineColor(l).hex }"></span>
                 <span class="line-name-text">{{ l.name }}</span>
               </span>
-              <small class="mono-num">{{ uniqueStationCount(l) }} 站</small>
+              <small class="mono-num">{{ t('unitStops', { n: uniqueStationCount(l) }) }}</small>
             </button>
-            <p v-if="network && !filteredLines.length" class="empty-hint">没有匹配的线路</p>
+            <p v-if="network && !filteredLines.length" class="empty-hint">{{ t('emptyLines') }}</p>
           </div>
         </div>
 
@@ -542,8 +541,8 @@ onBeforeUnmount(() => {
             id="topology-search"
             v-model="stationQuery"
             type="search"
-            placeholder="搜索车站名称…"
-            aria-label="搜索车站"
+            :placeholder="t('searchStations')"
+            :aria-label="t('searchStations')"
           >
           <div class="topology-stations">
             <button
@@ -553,9 +552,9 @@ onBeforeUnmount(() => {
               @click="chooseStation(s)"
             >
               <span class="line-name-text">{{ s.name }}</span>
-              <small class="mono-num">{{ s.terminals?.length ?? 0 }} 台 ↗</small>
+              <small class="mono-num">{{ t('unitPlatformsShort', { n: s.terminals?.length ?? 0 }) }}</small>
             </button>
-            <p v-if="network && !filteredStations.length" class="empty-hint">没有匹配的车站</p>
+            <p v-if="network && !filteredStations.length" class="empty-hint">{{ t('emptyStations') }}</p>
           </div>
         </div>
 
@@ -564,8 +563,8 @@ onBeforeUnmount(() => {
             id="topology-blockpost-search"
             v-model="blockPostQuery"
             type="search"
-            placeholder="搜索线路所或连接方向…"
-            aria-label="搜索线路所"
+            :placeholder="t('searchBlockPosts')"
+            :aria-label="t('searchBlockPosts')"
           >
           <div class="topology-stations">
             <button
@@ -578,9 +577,9 @@ onBeforeUnmount(() => {
                 <span class="blockpost-diamond"></span>
                 <span class="line-name-text">{{ bp.display_name }}</span>
               </span>
-              <small class="mono-num">{{ bp.name_source !== 'AUTO' ? '自定义' : `${bp.port_count} 口` }}</small>
+              <small class="mono-num">{{ bp.name_source !== 'AUTO' ? t('bpCustomBadge') : t('bpPortsShort', { n: bp.port_count }) }}</small>
             </button>
-            <p v-if="network && !filteredBlockPosts.length" class="empty-hint">没有匹配的线路所</p>
+            <p v-if="network && !filteredBlockPosts.length" class="empty-hint">{{ t('emptyBlockPosts') }}</p>
           </div>
         </div>
       </aside>
