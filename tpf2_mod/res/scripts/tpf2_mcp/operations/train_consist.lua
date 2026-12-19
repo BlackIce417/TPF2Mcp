@@ -67,6 +67,10 @@ function M.read(vehicle_id)
 end
 
 local function assign_seq(target, field_name, values)
+    local direct_ok = pcall(function() target[field_name] = values end)
+    if direct_ok and #seq(field(target, field_name)) == #values then
+        return
+    end
     local container = field(target, field_name)
     if container == nil then
         target[field_name] = values
