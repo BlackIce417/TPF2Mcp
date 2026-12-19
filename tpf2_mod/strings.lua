@@ -6,10 +6,10 @@ function data()
 快速启动（在 Mod 根目录执行，先运行 pip install -r mcp_server/requirements.txt）：
 - MCP 服务（Streamable HTTP）：python mcp_server/start_http_server.py -> http://127.0.0.1:8766/mcp
 - stdio MCP：python mcp_server/start_server.py
-- 本地铁路调度台：python mcp_server/start_api.py -> http://127.0.0.1:8765/
-  （旧版前端开发预览：npm --prefix ui/rail-map run dev -> http://127.0.0.1:5173/?view=network）
+- 本地铁路调度台（中/英双语）：python mcp_server/start_api.py -> http://127.0.0.1:8765/
 
-GitHub 仓库与文档：https://github.com/BlackIce417/TPF2Mcp
+最新版本与更新日志请参考 GitHub Releases：https://github.com/BlackIce417/TPF2Mcp/releases
+GitHub 仓库与完整文档：https://github.com/BlackIce417/TPF2Mcp
 
 ---
 
@@ -20,9 +20,9 @@ Provides 56 MCP tools covering directed rail topology, 5 Hz native train telemet
 Quick Start (from this Mod root, after pip install -r mcp_server/requirements.txt):
 - MCP (Streamable HTTP): python mcp_server/start_http_server.py -> http://127.0.0.1:8766/mcp
 - stdio MCP: python mcp_server/start_server.py
-- Local Dispatch UI: python mcp_server/start_api.py -> http://127.0.0.1:8765/
-  (Legacy dev preview: npm --prefix ui/rail-map run dev -> http://127.0.0.1:5173/?view=network)
+- Local Dispatch UI (ZH/EN): python mcp_server/start_api.py -> http://127.0.0.1:8765/
 
+Latest version & release notes: https://github.com/BlackIce417/TPF2Mcp/releases
 GitHub & Docs: https://github.com/BlackIce417/TPF2Mcp]]
 
     return {
