@@ -29,7 +29,8 @@ local function fresh_part(id,reversed)
     local info=assert(shop.model(id),"RAIL_MODEL_NOT_FOUND")
     local p=api.type.VehiclePart.new()
     p.modelId=id;p.reversed=reversed
-    local loads={};for i=1,info.compartments do loads[i]=-1 end
+    -- TPF2 requires 0-based valid loadConfig indices (`loadConfig[i] >= 0`); -1 triggers engine SIGABRT!
+    local loads={};for i=1,info.compartments do loads[i]=0 end
     consist.assign_seq(p,"loadConfig",loads)
     local v=api.type.TransportVehiclePart.new();v.part=p
     -- New parts use constructor defaults; never copy the donor's age/condition.
