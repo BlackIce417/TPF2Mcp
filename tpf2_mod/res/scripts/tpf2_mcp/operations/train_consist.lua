@@ -84,7 +84,8 @@ local function clone(entry)
         if value~=nil then part[key]=value end
     end
     local load_cfg = field(field(entry,"part"),"loadConfig")
-    if load_cfg~=nil then assign_seq(part,"loadConfig",seq(load_cfg)) end
+    local load_vals = load_cfg~=nil and seq(load_cfg) or {}
+    if load_cfg~=nil then assign_seq(part,"loadConfig",load_vals) end
     local result=api.type.TransportVehiclePart.new()
     result.part=part
     for _,key in ipairs({"purchaseTime","maintenanceState","targetMaintenanceState"}) do
@@ -92,7 +93,11 @@ local function clone(entry)
         if value~=nil then result[key]=value end
     end
     local auto_cfg = field(entry,"autoLoadConfig")
-    if auto_cfg~=nil then assign_seq(result,"autoLoadConfig",seq(auto_cfg)) end
+    local auto_vals = auto_cfg~=nil and seq(auto_cfg) or {}
+    if #auto_vals~=#load_vals then
+        auto_vals={};for i=1,#load_vals do auto_vals[i]=1 end
+    end
+    if #auto_vals>0 or auto_cfg~=nil then assign_seq(result,"autoLoadConfig",auto_vals) end
     return result
 end
 
@@ -118,7 +123,13 @@ function M.config(entries,grouping)
     local expected={}
     for _,entry in ipairs(entries) do
         local p=entry.part
-        expected[#expected+1]={p.modelId,p.reversed,seq(p.loadConfig)}
+        local lc=seq(p.loadConfig)
+        local alc=seq(entry.autoLoadConfig)
+        assert(#alc==#lc,"AUTOLOAD_CONFIG_LENGTH_MISMATCH")
+        for _,v in ipairs(lc) do
+            assert(type(v)=="number" and v>=0,"NEGATIVE_LOAD_CONFIG_INDEX")
+        end
+        expected[#expected+1]={p.modelId,p.reversed,lc}
     end
     assert(json.encode(shape)==json.encode({expected,grouping}),"NATIVE_CONFIG_READBACK_MISMATCH")
     return result

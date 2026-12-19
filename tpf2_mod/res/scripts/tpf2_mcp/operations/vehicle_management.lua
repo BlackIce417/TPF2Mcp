@@ -29,10 +29,16 @@ local function fresh_part(id,reversed)
     local info=assert(shop.model(id),"RAIL_MODEL_NOT_FOUND")
     local p=api.type.VehiclePart.new()
     p.modelId=id;p.reversed=reversed
-    -- TPF2 requires 0-based valid loadConfig indices (`loadConfig[i] >= 0`); -1 triggers engine SIGABRT!
-    local loads={};for i=1,info.compartments do loads[i]=0 end
+    -- TPF2 requires 0-based valid loadConfig indices (`loadConfig[i] >= 0`) and
+    -- `autoLoadConfig.size() == loadConfig.size()` (1 = automatic load config).
+    local loads,auto_loads={},{}
+    for i=1,info.compartments do
+        loads[i]=0
+        auto_loads[i]=1
+    end
     consist.assign_seq(p,"loadConfig",loads)
     local v=api.type.TransportVehiclePart.new();v.part=p
+    consist.assign_seq(v,"autoLoadConfig",auto_loads)
     -- New parts use constructor defaults; never copy the donor's age/condition.
     return v
 end
@@ -87,7 +93,17 @@ local function copy_for_purchase(id)
         local info=assert(shop.model(new.part.modelId))
         if shop.available(info)~=true then error("SOURCE_MODEL_NO_LONGER_AVAILABLE") end
         for _,k in ipairs({"color","logo"}) do local value=f(p,k);if value~=nil then new.part[k]=value end end
-        local lc=f(p,"loadConfig");if lc~=nil then consist.assign_seq(new.part,"loadConfig",seq(lc)) end
+        local lc=f(p,"loadConfig")
+        if lc~=nil then
+            local lc_vals=seq(lc)
+            consist.assign_seq(new.part,"loadConfig",lc_vals)
+            local alc=f(entry,"autoLoadConfig")
+            local alc_vals=alc~=nil and seq(alc) or {}
+            if #alc_vals~=#lc_vals then
+                alc_vals={};for i=1,#lc_vals do alc_vals[i]=1 end
+            end
+            consist.assign_seq(new,"autoLoadConfig",alc_vals)
+        end
         entries[#entries+1]=new
     end
     local before=assert(consist.read(id))
