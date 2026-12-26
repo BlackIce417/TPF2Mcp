@@ -36,6 +36,7 @@ from tpf2_mcp.algorithms.junction_naming import (
 from tpf2_mcp.algorithms.timetable_planner import plan_line_timetables
 from tpf2_mcp.algorithms.timetable_prediction import TimetablePredictor, project_prediction_to_wall
 from tpf2_mcp.services.tasks import TaskOrchestrator
+from tpf2_mcp.services.ticketing import TicketingService
 from tpf2_mcp.services.vehicle_length import VehicleModelLengthResolver
 from tpf2_ui.web_store import WebMutationStore
 
@@ -115,6 +116,7 @@ class RailMapState:
             fleet_executor=self._execute_fleet_action,
         )
         self.congestion_advisor = CongestionAdvisor()
+        self.ticketing_service = TicketingService()
         self.infrastructure_speed_profile: dict = {}
         self.infrastructure_speed_profile_mtime = 0.0
         self.dispatch_platform = DispatchControlPlatform(

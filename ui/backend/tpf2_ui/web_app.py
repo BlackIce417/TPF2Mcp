@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
 from tpf2_mcp.transport.bridge import BridgeError
+from tpf2_mcp.services.ticketing import TicketingService
 from tpf2_mcp.algorithms.dispatch_regions import current_region_view
 from tpf2_mcp.algorithms.junctions import ALGORITHM_VERSION as JUNCTION_ALGORITHM_VERSION
 
@@ -42,6 +43,22 @@ class DispatchCommandRequest(StrictBody):
 
 class BlockPostRenameRequest(StrictBody):
     name: str | None = None
+
+
+class TicketingConfigRequest(StrictBody):
+    mode: str
+    max_cost_ratio: float | None = None
+    max_cost_delta: float | None = None
+    mode_margin: float | None = None
+    safety_margin: int | None = None
+    pending_ttl_ms: int | None = None
+    od_allowlist: list[Any] | None = None
+    line_allowlist: list[int] | None = None
+    reset_stats: bool = False
+
+
+class TicketingResetRequest(StrictBody):
+    reason: str | None = None
 
 
 def _json(value: dict[str, Any], status_code: int = 200) -> JSONResponse:
@@ -340,6 +357,66 @@ def create_web_app(state: Any, *, manage_watcher: bool = False, serve_frontend: 
         save_id = state.current_save_id()
         rows = state.web_store.recent(save_id, limit)
         return _json({"save_id": save_id, "count": len(rows), "entries": rows})
+
+    fallback_ticketing = TicketingService()
+
+    def _ticketing() -> TicketingService:
+        return getattr(state, "ticketing_service", None) or fallback_ticketing
+
+    @app.get("/api/ticketing/status")
+    def ticketing_status(include_corridors: bool = Query(default=True), refresh: bool = Query(default=False)):
+        value = _ticketing().get_status(include_corridors=include_corridors, force_refresh=refresh)
+        return _json(value)
+
+    @app.get("/api/ticketing/corridors")
+    def ticketing_corridors(
+        line_id: int | None = Query(default=None, ge=1),
+        only_congested: bool = Query(default=False),
+        only_parallel: bool = Query(default=False),
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        try:
+            value = _ticketing().get_corridors(
+                line_id=line_id,
+                only_congested=only_congested,
+                only_parallel=only_parallel,
+                limit=limit,
+            )
+        except ValueError as exc:
+            return _json({"error": "INVALID_REQUEST", "reason": str(exc)}, 400)
+        except (OSError, RuntimeError) as exc:
+            return _json({"error": "TICKETING_UNAVAILABLE", "reason": str(exc)}, 503)
+        return _json(value)
+
+    @app.post("/api/ticketing/config")
+    def ticketing_configure(body: TicketingConfigRequest):
+        payload = body.model_dump()
+        try:
+            value = _ticketing().configure(
+                mode=body.mode,
+                max_cost_ratio=body.max_cost_ratio,
+                max_cost_delta=body.max_cost_delta,
+                mode_margin=body.mode_margin,
+                safety_margin=body.safety_margin,
+                pending_ttl_ms=body.pending_ttl_ms,
+                od_allowlist=body.od_allowlist,
+                line_allowlist=body.line_allowlist,
+                reset_stats=body.reset_stats,
+            )
+        except ValueError as exc:
+            return _json({"error": "INVALID_REQUEST", "reason": str(exc)}, 400)
+        except (OSError, RuntimeError) as exc:
+            return _json({"error": "TICKETING_IPC_ERROR", "reason": str(exc)}, 503)
+        return record_mutation("/api/ticketing/config", "CONFIGURE_TICKETING", payload, value)
+
+    @app.post("/api/ticketing/reset-stats")
+    def ticketing_reset_stats(body: TicketingResetRequest):
+        payload = body.model_dump()
+        try:
+            value = _ticketing().reset_stats()
+        except (OSError, RuntimeError) as exc:
+            return _json({"error": "TICKETING_IPC_ERROR", "reason": str(exc)}, 503)
+        return record_mutation("/api/ticketing/reset-stats", "RESET_TICKETING_STATS", payload, value)
 
     # Serve unified Vue 3 frontend production build (`ui/frontend/dist`) when enabled
     # by the standalone server, with SPA fallback so refreshing sub-routes never returns 404.
