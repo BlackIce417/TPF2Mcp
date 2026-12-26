@@ -20,6 +20,139 @@ static BOOL is_readable_range(const void* address, SIZE_T length)
 	return length <= memory_info.RegionSize - (begin - region_begin);
 }
 
+static bool decode_modrm(const unsigned char* code, SIZE_T length, SIZE_T& pos) noexcept
+{
+	if (pos >= length) return false;
+	const unsigned char modrm = code[pos++];
+	const unsigned char mod = (modrm >> 6) & 0x3u;
+	const unsigned char rm = modrm & 0x7u;
+	if (mod == 3u) return true;
+	if (mod == 0u && rm == 5u) {
+		// RIP-relative addressing ([rip + disp32]): cannot be relocated verbatim.
+		return false;
+	}
+	bool disp32 = false;
+	bool disp8 = (mod == 1u);
+	if (mod == 2u) disp32 = true;
+	if (rm == 4u) {
+		if (pos >= length) return false;
+		const unsigned char sib = code[pos++];
+		const unsigned char base = sib & 0x7u;
+		if (mod == 0u && base == 5u) disp32 = true;
+	}
+	const SIZE_T disp_bytes = disp32 ? 4u : (disp8 ? 1u : 0u);
+	if (pos + disp_bytes > length) return false;
+	pos += disp_bytes;
+	return true;
+}
+
+bool DetourManager::validate_prologue_copyable(const unsigned char* code, SIZE_T length) noexcept
+{
+	if (code == nullptr || length < kMinDetourLength || length > kMaxDetourLength) {
+		return false;
+	}
+	SIZE_T pos = 0;
+	while (pos < length) {
+		bool has_66 = false;
+		bool has_f2 = false;
+		bool has_f3 = false;
+		unsigned char rex = 0;
+		// Legacy prefixes
+		for (int prefix_count = 0; pos < length && prefix_count < 4; ++prefix_count) {
+			const unsigned char b = code[pos];
+			if (b == 0x66) { has_66 = true; ++pos; }
+			else if (b == 0xF2) { has_f2 = true; ++pos; }
+			else if (b == 0xF3) { has_f3 = true; ++pos; }
+			else break;
+		}
+		if (pos >= length) return false;
+		// Optional REX prefix (0x40..0x4F)
+		if ((code[pos] & 0xF0u) == 0x40u) {
+			rex = code[pos++];
+			if (pos >= length) return false;
+		}
+		const bool rex_w = (rex & 0x08u) != 0;
+		const unsigned char op = code[pos++];
+
+		// Explicitly forbid relative branches/calls, returns, and traps.
+		if (op == 0xE8 || op == 0xE9 || op == 0xEB ||
+			(op >= 0x70 && op <= 0x7F) ||
+			(op >= 0xE0 && op <= 0xE3) ||
+			op == 0xC2 || op == 0xC3 || op == 0xCA || op == 0xCB || op == 0xCC) {
+			return false;
+		}
+
+		// 1-byte register push/pop (0x50..0x5F) and nop (0x90)
+		if ((op >= 0x50 && op <= 0x5F) || op == 0x90) {
+			continue;
+		}
+		// Standard ALU / mov / lea / test / movsxd with ModRM (no immediate)
+		if ((op >= 0x00 && op <= 0x03) || (op >= 0x08 && op <= 0x0B) ||
+			(op >= 0x20 && op <= 0x23) || (op >= 0x28 && op <= 0x2B) ||
+			(op >= 0x30 && op <= 0x33) || (op >= 0x38 && op <= 0x3B) ||
+			op == 0x63 || op == 0x84 || op == 0x85 ||
+			(op >= 0x88 && op <= 0x8B) || op == 0x8D) {
+			if (!decode_modrm(code, length, pos)) return false;
+			continue;
+		}
+		// ALU r/m, imm8 (0x80, 0x83)
+		if (op == 0x80 || op == 0x83) {
+			if (!decode_modrm(code, length, pos) || pos + 1 > length) return false;
+			pos += 1;
+			continue;
+		}
+		// ALU r/m, imm32/imm16 (0x81)
+		if (op == 0x81) {
+			const SIZE_T imm = (has_66 && !rex_w) ? 2u : 4u;
+			if (!decode_modrm(code, length, pos) || pos + imm > length) return false;
+			pos += imm;
+			continue;
+		}
+		// MOV r/m8, imm8 (0xC6) / MOV r/m32/64, imm32/imm16 (0xC7)
+		if (op == 0xC6 || op == 0xC7) {
+			const SIZE_T imm = (op == 0xC6) ? 1u : ((has_66 && !rex_w) ? 2u : 4u);
+			if (!decode_modrm(code, length, pos) || pos + imm > length) return false;
+			pos += imm;
+			continue;
+		}
+		// MOV r, imm (0xB8..0xBF)
+		if (op >= 0xB8 && op <= 0xBF) {
+			const SIZE_T imm = rex_w ? 8u : (has_66 ? 2u : 4u);
+			if (pos + imm > length) return false;
+			pos += imm;
+			continue;
+		}
+		// 0xFF /6 (push r/m64) only; reject /2 call, /4 jmp etc.
+		if (op == 0xFF) {
+			if (pos >= length) return false;
+			const unsigned char reg = (code[pos] >> 3) & 0x7u;
+			if (reg != 6u) return false;
+			if (!decode_modrm(code, length, pos)) return false;
+			continue;
+		}
+		// Two-byte opcodes (0x0F xx)
+		if (op == 0x0F) {
+			if (pos >= length) return false;
+			const unsigned char op2 = code[pos++];
+			// Reject Jcc rel32 (0x0F 0x80..0x8F)
+			if (op2 >= 0x80 && op2 <= 0x8F) return false;
+			// Multi-byte NOP (0x0F 0x1F), SSE mov (0x10, 0x11, 0x28, 0x29),
+			// movzx/movsx (0xB6, 0xB7, 0xBE, 0xBF)
+			if (op2 == 0x1F || op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
+				op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF) {
+				if (!decode_modrm(code, length, pos)) return false;
+				(void)has_f2;
+				(void)has_f3;
+				continue;
+			}
+			return false;
+		}
+		// Fail closed on any unrecognized opcode.
+		return false;
+	}
+	return pos == length;
+}
+
 
 DetourManager& DetourManager::Instance() {
     static DetourManager Instance;
@@ -46,6 +179,25 @@ DetourManager::HookCallGuard DetourManager::adopt_hook_call()
 BOOL DetourManager::is_draining() const
 {
 	return state_.load(std::memory_order_acquire) == DetourState::Draining;
+}
+
+void DetourManager::mark_sticky_resident() noexcept
+{
+	bool expected = false;
+	if (!sticky_resident_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+		return;
+	}
+	// Pin the containing DLL module so FreeLibrary cannot unmap trampoline/hook code.
+	HMODULE pinned = nullptr;
+	GetModuleHandleExW(
+		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+		reinterpret_cast<LPCWSTR>(&DetourManager::Instance),
+		&pinned);
+}
+
+bool DetourManager::is_sticky_resident() const noexcept
+{
+	return sticky_resident_.load(std::memory_order_acquire);
 }
 
 void DetourManager::leave_hook()
@@ -91,13 +243,11 @@ int DetourManager::RegisterHook(UINT64* target, DWORD length) {
 BOOL DetourManager::AllocateTrampolinePage(struct HookTarget& bp)
 {
 	std::unique_lock _vec_page_lock(vec_page_lock);
-	for (int i = 0; i < trampolinePages_.size(); ++i) {
+	for (size_t i = 0; i < trampolinePages_.size(); ++i) {
 		TrampolinePage& page = trampolinePages_[i];
-		if (page.left_size < page.block_size) {
+		if (page.left_size < page.block_size || page.used_blocks >= kTrampolineBlocksPerPage) {
             continue;
 		}
-		//Assume not block was freed. If a block was freed, we should check if the block is used or not, 
-        // so bp.start_in_page should be calculated by the index of the block, not by used_blocks.
 		bp.page = page.page_base;
         bp.start_in_page = page.used_blocks * page.block_size;
         page.used_blocks++;
@@ -105,7 +255,7 @@ BOOL DetourManager::AllocateTrampolinePage(struct HookTarget& bp)
 		return TRUE;
 	}
 	// If no suitable page was found, allocate a new one
-	VOID* new_page = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	VOID* new_page = VirtualAlloc(NULL, kTrampolinePageSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
 	if (new_page == nullptr) {
 		return FALSE;
 	}
@@ -115,14 +265,12 @@ BOOL DetourManager::AllocateTrampolinePage(struct HookTarget& bp)
 	new_trampoline_page.left_size -= new_trampoline_page.block_size;
 
 	trampolinePages_.push_back(new_trampoline_page);
-	bp.page = new_trampoline_page.page_base;
+	TrampolinePage& stored = trampolinePages_.back();
+	bp.page = stored.page_base;
 	bp.start_in_page = 0;
 
 	std::unique_lock _map_page_lock(map_page_lock);
-	trampolineMap_.clear();
-	for (TrampolinePage& page : trampolinePages_) {
-		trampolineMap_[page.page_base] = &page;
-	}
+	trampolineMap_[stored.page_base] = &stored;
 	return TRUE;
 }
 
@@ -131,9 +279,10 @@ int DetourManager::install_detour(unsigned char* target, const unsigned char* ex
 {
 	std::unique_lock manager_guard(lock_);
 	if (target == nullptr || expected == nullptr || hook == nullptr || original == nullptr ||
-		length < 14 || length > 18 || !is_readable_range(target, length) ||
+		length < kMinDetourLength || length > kMaxDetourLength || !is_readable_range(target, length) ||
+		!validate_prologue_copyable(expected, length) ||
 		state_.load(std::memory_order_acquire) == DetourState::Draining) {
-		OutputDebugStringA("DetourManager::install_detour: invalid arguments\n");
+		OutputDebugStringA("DetourManager::install_detour: invalid arguments or unsafe prologue\n");
 		return 0;
 	}
 	if (memcmp(target, expected, length) != 0) {
@@ -166,8 +315,8 @@ int DetourManager::install_detour(unsigned char* target, const unsigned char* ex
 		return 0;
 	}
 	auto* block = reinterpret_cast<unsigned char*>(bp.page) + bp.start_in_page;
-	auto* gateway = block;
-	auto* trampoline = block + 32;
+	auto* gateway = block + offsetof(TrampolineBlock, gateway);
+	auto* trampoline = block + offsetof(TrampolineBlock, original);
 	SIZE_T gateway_offset = 0;
 	gateway[gateway_offset++] = 0x50;
 	gateway[gateway_offset++] = 0x48;
@@ -185,7 +334,7 @@ int DetourManager::install_detour(unsigned char* target, const unsigned char* ex
 	gateway_offset += sizeof(uint32_t);
 	*reinterpret_cast<uint64_t*>(gateway + gateway_offset) = reinterpret_cast<uint64_t>(hook);
 	gateway_offset += sizeof(uint64_t);
-	while (gateway_offset < 32) {
+	while (gateway_offset < sizeof(TrampolineBlock::gateway)) {
 		gateway[gateway_offset++] = 0x90;
 	}
 
@@ -220,7 +369,7 @@ int DetourManager::install_detour(unsigned char* target, const unsigned char* ex
     target[1] = 0x25;
     *(uint32_t*)(target + 2) = 0;
 	*(uint64_t*)(target + 6) = (uint64_t)gateway;
-    for (SIZE_T i = 14; i < length; ++i)
+    for (SIZE_T i = kAbsoluteJumpSize; i < length; ++i)
         target[i] = 0x90;
     FlushInstructionCache(GetCurrentProcess(), target, length);
 	DWORD ignored = 0;
@@ -238,6 +387,10 @@ int DetourManager::install_detour(unsigned char* target, const unsigned char* ex
 int DetourManager::uninstall_all_detours()
 {
 	std::unique_lock manager_guard(lock_);
+	if (sticky_resident_.load(std::memory_order_acquire)) {
+		OutputDebugStringA("DetourManager::uninstall_all_detours: refused (sticky resident process-lifetime hooks)\n");
+		return 0;
+	}
 	state_.store(DetourState::Draining, std::memory_order_release);
 	int result = 1;
 	std::unique_lock vec_hook_guard(vec_hook_lock);
@@ -275,7 +428,7 @@ int DetourManager::uninstall_all_detours()
 
 	std::unique_lock vec_page_guard(vec_page_lock);
 	std::unique_lock map_page_guard(map_page_lock);
-	std::vector<TrampolinePage> remaining_pages;
+	std::deque<TrampolinePage> remaining_pages;
 	for (const TrampolinePage& page : trampolinePages_) {
 		if (page.page_base != nullptr && !VirtualFree(page.page_base, 0, MEM_RELEASE)) {
 			result = 0;

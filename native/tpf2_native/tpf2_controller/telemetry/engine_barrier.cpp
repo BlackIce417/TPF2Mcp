@@ -12,6 +12,7 @@ using Step = void (*)(void*, float);
 using Notify = void (*)(void*, void*, void*);
 Step original_step{};
 Notify original_add{}, original_remove{};
+std::atomic_bool g_exe_verified{false};
 
 constexpr unsigned char expected_sha[] = {
     0x78,0x2b,0x90,0x4a,0x8f,0x7b,0xbd,0xac,0x1f,0x7a,0x18,0x52,0x8f,0x1a,0x5c,0x77,
@@ -49,8 +50,17 @@ bool verified_exe() noexcept {
 template<Notify* Original>
 void notify(void* system, void* engine, void* entities) {
     auto guard = DetourManager::Instance().adopt_hook_call();
-    Observer::WriteScope scope(observer, GetCurrentThreadId());
+    const DWORD tid = GetCurrentThreadId();
+    Observer::WriteScope scope(observer, tid);
     (*Original)(system, engine, entities);
+    const DWORD sim = observer.owner.load(std::memory_order_acquire);
+    if (sim && tid == sim && !observer.blocked()) {
+        if constexpr (Original == &original_add) {
+            if (auto cb = terminal_added_cb.load(std::memory_order_acquire)) cb(engine, entities);
+        } else if constexpr (Original == &original_remove) {
+            if (auto cb = terminal_removed_cb.load(std::memory_order_acquire)) cb(entities);
+        }
+    }
 }
 
 void engine_step(void* engine, float dt) {
@@ -69,10 +79,15 @@ bool matches(const unsigned char* p, const unsigned char* expected, size_t n) no
 }
 }
 
+bool exe_verified() noexcept {
+    return g_exe_verified.load(std::memory_order_acquire);
+}
+
 void install() noexcept {
     auto* base = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
     observer.fallback = "EXE_SHA256_MISMATCH";
     if (!base || !verified_exe()) return;
+    g_exe_verified.store(true, std::memory_order_release);
     observer.fallback = "ENTRY_MISMATCH";
     if (!matches(base + 0x23E1850, step_bytes, sizeof(step_bytes)) ||
         !matches(base + 0xA80D60, add_bytes, sizeof(add_bytes)) ||

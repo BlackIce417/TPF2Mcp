@@ -4,6 +4,7 @@
 #include "../../shared/native_command_ipc.h"
 #include "train_motion.h"
 #include "../telemetry/engine_barrier.h"
+#include "../ticketing/ticketing_hooks.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -1008,9 +1009,9 @@ static uint32_t dispatch_command(const Tpf2CommandSlot *command, char *detail, s
     case TPF2_CMD_GET_CAPABILITIES:
         if (command->payload_size) return TPF2_COMMAND_INVALID_PAYLOAD;
 #ifdef TPF2_TICKET_SHADOW
-        strncpy_s(detail, detail_size, "v2;transaction;speed;ticket_shadow;train_movement_experimental;movement_return_check", _TRUNCATE);
+        strncpy_s(detail, detail_size, "v2;transaction;speed;ticket_shadow;passenger_ticketing_bplus;train_movement_experimental;movement_return_check", _TRUNCATE);
 #else
-        strncpy_s(detail, detail_size, "v2;transaction;speed;station;routing;path;train_movement_experimental;movement_return_check", _TRUNCATE);
+        strncpy_s(detail, detail_size, "v2;transaction;speed;station;routing;path;passenger_ticketing_bplus;train_movement_experimental;movement_return_check", _TRUNCATE);
 #endif
         return TPF2_COMMAND_OK;
     case TPF2_CMD_BEGIN_TRANSACTION: return begin_transaction(command);
@@ -1032,6 +1033,9 @@ static uint32_t dispatch_command(const Tpf2CommandSlot *command, char *detail, s
     case TPF2_CMD_RELEASE_TRAIN_MOVEMENT:
     case TPF2_CMD_GET_TRAIN_MOVEMENT:
         return train_motion_command(command, detail, detail_size);
+    case TPF2_CMD_SET_TICKETING_CONFIG:
+    case TPF2_CMD_GET_TICKETING_STATUS:
+        return tpf2::ticketing::handle_command(command, detail, detail_size);
     case TPF2_CMD_REMOVE_SPEED_RULE:
     case TPF2_CMD_REMOVE_STATION_RULE:
     case TPF2_CMD_REMOVE_ROUTING_RULE:
@@ -1530,10 +1534,11 @@ static int install_hooks(void)
         return 0;
     }
     native_telemetry::barrier::install();
+    tpf2::ticketing::install_hooks();
 #ifdef TPF2_TICKET_SHADOW
-    write_status("ACTIVE", "TICKET_SHADOW_NO_ROUTING_HOOKS");
+    write_status("ACTIVE", tpf2::ticketing::hooks_installed() ? "TICKET_PHASE2_SHADOW_READY" : "TICKET_SHADOW_NO_ROUTING_HOOKS");
 #else
-    write_status("ACTIVE", "VERSION_LOCKED_STATION_AND_PATH_CONTROL_HOOKS");
+    write_status("ACTIVE", tpf2::ticketing::hooks_installed() ? "VERSION_LOCKED_CONTROL_AND_TICKETING_SHADOW" : "VERSION_LOCKED_STATION_AND_PATH_CONTROL_HOOKS");
 #endif
     return 1;
 }
@@ -1662,6 +1667,14 @@ VOID start_tpf2(HMODULE self)
 
 extern "C" __declspec(dllexport) BOOL tpf2_controller_prepare_unload(DWORD timeout_ms)
 {
+    if (dtmgr.is_sticky_resident())
+    {
+        // Process-lifetime hooks cannot be safely unpatched or unloaded while
+        // the host process is alive. Disable ticketing logically and refuse unload.
+        tpf2::ticketing::disable_logically();
+        write_status("ACTIVE", "STICKY_RESIDENT_UNLOAD_REFUSED");
+        return FALSE;
+    }
     // Restore game-owned paths before removing the update hook that performs it.
     if (!prepare_train_motion_unload(timeout_ms ? timeout_ms : 15000))
         return FALSE;

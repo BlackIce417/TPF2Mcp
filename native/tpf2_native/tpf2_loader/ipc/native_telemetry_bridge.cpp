@@ -74,6 +74,7 @@ extern "C" int tpf2_loader_native_telemetry_publish(std::uint64_t epoch, const c
         std::strcmp(key, "operational-telemetry-vehicle_positions.json") &&
         std::strcmp(key, "operational-telemetry-train_footprints.json") &&
         std::strcmp(key, "operational-telemetry-rail_waiting.json") &&
+        std::strcmp(key, "operational-telemetry-ticketing_status.json") &&
         std::strcmp(key, "native-telemetry-performance.json")) return 0;
     AcquireSRWLockShared(&lock);
     bool ok = live() && epoch == context.epoch && seed_ready &&

@@ -1,7 +1,9 @@
 #include "pch.h"
 #include "native_telemetry.h"
 #include "engine_barrier.h"
+#include "../ticketing/bplus_ledger.h"
 #include <optional>
+#include <atomic>
 #include "../../shared/native_telemetry_bridge.h"
 #include "../../shared/train_telemetry_protocol.h"
 #include <algorithm>
@@ -171,6 +173,27 @@ struct Quality {
 PerfBreakdown last_perf;
 bool faulted{};
 SRWLOCK sample_lock = SRWLOCK_INIT;
+std::atomic<TicketingSnapshotSink> g_ticketing_sink{nullptr};
+
+tpf2::ticketing::TrainState classify_train_state(
+    int raw_state, bool user_stopped, bool no_path,
+    bool has_path, bool approaching_station,
+    uint8_t doors_open_byte, float time_until_close_doors) noexcept
+{
+    if (user_stopped || no_path) return tpf2::ticketing::TrainState::Stopped;
+    if (raw_state == 0 || raw_state == 3) return tpf2::ticketing::TrainState::Depot;
+    if (raw_state == 1) {
+        return (has_path && approaching_station)
+            ? tpf2::ticketing::TrainState::Approaching
+            : tpf2::ticketing::TrainState::EnRoute;
+    }
+    if (raw_state != 2) return tpf2::ticketing::TrainState::Unknown;
+    if (doors_open_byte == 0) return tpf2::ticketing::TrainState::Closed;
+    if (doors_open_byte == 1 && std::isfinite(time_until_close_doors) && time_until_close_doors >= 0.0f) {
+        return tpf2::ticketing::TrainState::Boarding;
+    }
+    return tpf2::ticketing::TrainState::DoorsUnverified;
+}
 
 bool bind() {
     if (get_context) return true;
@@ -432,6 +455,8 @@ struct Candidate {
     const TrainTelemetryFrameHeader& h;
     std::vector<u32> lines;
     Json out;
+    std::vector<tpf2::ticketing::ControlledLineInput> ctrl_lines;
+    std::vector<tpf2::ticketing::WaitingInput> waiting_rows;
 
     void encode() {
         for (u32 i = 0; i < h.train_count; ++i) {
@@ -452,6 +477,9 @@ struct Candidate {
         Lookup lookup{{m}};
         lookup.init(terminal);
         out.text.reserve(4096);
+        ctrl_lines.clear();
+        ctrl_lines.reserve(lines.size());
+        waiting_rows.clear();
         out.raw("{\"schema_version\":1,\"frame_binding_version\":2,\"session_id\":").string(session)
            .raw(",\"sample_sequence\":").sequence_number(h.sample_sequence)
            .raw(",\"game_time\":").integer(stats.millis);
@@ -465,13 +493,20 @@ struct Candidate {
                 throw "INVALID_LINE_VECTOR";
             const auto n = m.vector_size(stops, 168, 65536);
             if (!n || stats.stops + n > 131072) throw "INVALID_STOP_COUNT";
+            tpf2::ticketing::ControlledLineInput line_input{};
+            line_input.line_id = line;
+            line_input.stop_groups.reserve(n);
             for (i32 i = 0; i < static_cast<i32>(n); ++i) {
                 if (auto reason = barrier::observer.blocked()) throw reason;
+                const u32 station_group = load<u32>(reinterpret_cast<void*>(stops.begin + 168ULL * static_cast<size_t>(i)));
+                line_input.stop_groups.push_back(station_group);
                 const auto number = lookup.passengers(static_cast<i32>(line), i);
                 if (!number) throw "INVALID_TERMINAL_BUCKET";
+                waiting_rows.push_back(tpf2::ticketing::WaitingInput{line, i, *number});
                 if (stats.stops++) out.raw(",");
                 out.raw("[").integer(line).raw(",").integer(i).raw(",").integer(*number).raw("]");
             }
+            ctrl_lines.push_back(std::move(line_input));
             ++stats.lines;
         }
         out.raw("]}");
@@ -584,6 +619,8 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     prefix(footprints, sampled, "train_footprints", "OPERATIONAL_TRAIN_FOOTPRINT_FRAME");
     last_perf.json_serialization_ticks += qpc_now() - t_json_prefix;
     size_t trains_seen = 0;
+    std::vector<tpf2::ticketing::TrainInput> ticketing_trains;
+    ticketing_trains.reserve(h.train_count);
     for (size_t vi = 0; vi < ids.size(); ++vi) {
         int64_t t_v0 = qpc_now();
         uint32_t id = ids[vi];
@@ -786,6 +823,26 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         t.freight_summary_count = static_cast<uint16_t>(freight_count);
         t.gross_weight_t = t.empty_weight_t + t.passenger_weight_t + t.freight_weight_t;
         store(frame.data(), offset, t);
+        if (t.flags & TrainPassenger) {
+            const int raw_state = load<int>(tv, 144);
+            const uint8_t door_byte = load<uint8_t>(tv, 340);
+            const float close_timer = load<float>(tv, 268);
+            const bool u_stopped = load<uint8_t>(tv, 148) != 0;
+            const bool no_p = load<uint8_t>(tv, 328) != 0;
+            const bool approach = path && load<uint8_t>(path, 88) != 0;
+            tpf2::ticketing::TrainInput ti{};
+            ti.vehicle_id = id;
+            ti.line_id = static_cast<uint32_t>(t.line_entity_id);
+            ti.capacity = static_cast<int32_t>(t.passenger_capacity);
+            ti.load = static_cast<int32_t>(t.passenger_count);
+            ti.stop_index = load<int>(tv, 164);
+            ti.state = classify_train_state(raw_state, u_stopped, no_p, path != nullptr, approach, door_byte, close_timer);
+            ti.remaining_path_edges = valid_edge ? static_cast<int32_t>(static_cast<int64_t>(edge_count) - index) : -1;
+            ti.current_edge_id = valid_edge ? edge.entity : 0;
+            ti.current_edge_direction = valid_edge ? static_cast<int8_t>(edge.direction != 0 ? 1 : 0) : -1;
+            ti.current_edge_param = valid_edge ? (edge.direction ? pos01 : (1.0f - pos01)) : -1.0f;
+            ticketing_trains.push_back(ti);
+        }
         int64_t t_sum1 = qpc_now();
         last_perf.cargo_count_ticks += t_sum1 - t_sum0;
         footprints.raw("],\"complete\":").boolean(complete).raw("}}");
@@ -834,8 +891,17 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
             queue.status = "LOADER_RECEIPT_UNAVAILABLE";
         else if (ids.size() > 2048) queue.status = "POSITIONS_TRUNCATED";
         else {
-            waiting::Candidate candidate{m, engine, systems->terminal, line_type, c.session, frame, h, {}, {}};
+            waiting::Candidate candidate{m, engine, systems->terminal, line_type, c.session, frame, h, {}, {}, {}, {}};
             waiting::publish_frame(candidate, c.epoch);
+            if (waiting::stats.status && std::strcmp(waiting::stats.status, "OK") == 0) {
+                if (auto sink = g_ticketing_sink.load(std::memory_order_acquire)) {
+                    const std::string tjson = sink(c.epoch, queue.millis, c.session, h.sample_sequence,
+                                                   candidate.ctrl_lines, ticketing_trains, candidate.waiting_rows);
+                    if (!tjson.empty()) {
+                        publish(c.epoch, "operational-telemetry-ticketing_status.json", tjson.data(), tjson.size());
+                    }
+                }
+            }
         }
     }
     motion.clear();
@@ -947,5 +1013,8 @@ void after_vehicle_update(void* system, void* engine, int, float) noexcept {
 }
 void barrier::after_step(void* engine) noexcept {
     run_sample(nullptr, engine);
+}
+void set_ticketing_snapshot_sink(TicketingSnapshotSink sink) noexcept {
+    g_ticketing_sink.store(sink, std::memory_order_release);
 }
 }

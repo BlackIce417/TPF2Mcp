@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <deque>
 #include <shared_mutex>
 #include <Windows.h>
 #include <vector>
@@ -20,6 +21,21 @@ public:
 		Uninstalled
 	};
 
+	struct TrampolineBlock {
+		unsigned char gateway[32];
+		unsigned char original[96];
+	};
+	static_assert(sizeof(TrampolineBlock) == 128, "TrampolineBlock must be 128 bytes");
+	static constexpr DWORD kTrampolinePageSize = 0x1000;
+	static constexpr DWORD kTrampolineBlockSize = static_cast<DWORD>(sizeof(TrampolineBlock));
+	static constexpr DWORD kTrampolineBlocksPerPage = kTrampolinePageSize / kTrampolineBlockSize;
+	static constexpr SIZE_T kAbsoluteJumpSize = 14;
+	static constexpr SIZE_T kMinDetourLength = kAbsoluteJumpSize;
+	static constexpr SIZE_T kMaxDetourLength = sizeof(TrampolineBlock::original) - kAbsoluteJumpSize;
+	static_assert(kTrampolinePageSize % kTrampolineBlockSize == 0);
+	static_assert(kTrampolineBlocksPerPage == 32);
+	static_assert(kMaxDetourLength == 82);
+
 	class HookCallGuard
 	{
 	public:
@@ -34,13 +50,20 @@ public:
 	};
 
 	static DetourManager& Instance();
+	static bool validate_prologue_copyable(const unsigned char* code, SIZE_T length) noexcept;
+
 	DetourManager(const DetourManager&) = delete;
 	DetourManager& operator=(const DetourManager&) = delete;
 
 	int install_detour(unsigned char* target, const unsigned char* expected, SIZE_T length,
 		void* hook, void** original, const char* failure);
 
-	//uninstall all hooks.
+	// Irreversibly pin this module and disable runtime detour uninstallation/freeing
+	// for the lifetime of the host process.
+	void mark_sticky_resident() noexcept;
+	bool is_sticky_resident() const noexcept;
+
+	//uninstall all hooks (rejected with 0 if sticky_resident_ is set).
 	int uninstall_all_detours();
 	// The gateway has already incremented the call count. Every installed
 	// hook must create this guard at function entry so it is decremented.
@@ -61,21 +84,16 @@ private:
 
 	struct TrampolinePage {
 		UINT64* page_base = nullptr;
-		DWORD length = 0x1000;
+		DWORD length = kTrampolinePageSize;
 		DWORD used_blocks = 0;
-		DWORD block_size = 64;
-		DWORD left_size = 0x1000;
+		DWORD block_size = kTrampolineBlockSize;
+		DWORD left_size = kTrampolinePageSize;
 	};
-
-	struct TrampolineBlock {
-		unsigned char gateway[32];
-		unsigned char original[32];
-	};
-	static_assert(sizeof(TrampolineBlock) == 64);
 
 	std::shared_mutex lock_;
 	std::atomic_uint32_t active_calls_{ 0 };
 	std::atomic<DetourState> state_{ DetourState::Active };
+	std::atomic_bool sticky_resident_{ false };
 
 	std::shared_timed_mutex vec_hook_lock;
 	std::shared_timed_mutex map_hook_lock;
@@ -84,7 +102,7 @@ private:
 
 	std::shared_timed_mutex vec_page_lock;
 	std::shared_timed_mutex map_page_lock;
-	std::vector<TrampolinePage> trampolinePages_;
+	std::deque<TrampolinePage> trampolinePages_;
 	std::unordered_map<UINT64*, TrampolinePage*> trampolineMap_;
 
 	//ret code 0: success

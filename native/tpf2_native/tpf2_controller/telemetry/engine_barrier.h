@@ -41,6 +41,11 @@ struct Observer {
 };
 static_assert(std::atomic_uint64_t::is_always_lock_free);
 inline Observer observer;
+using TerminalAddedCb = void (*)(void* engine, void* entity_ptr) noexcept;
+using TerminalRemovedCb = void (*)(void* entity_ptr) noexcept;
+inline std::atomic<TerminalAddedCb> terminal_added_cb{nullptr};
+inline std::atomic<TerminalRemovedCb> terminal_removed_cb{nullptr};
 void install() noexcept;
+bool exe_verified() noexcept;
 void after_step(void* engine) noexcept;
 }
