@@ -8,6 +8,8 @@ function data()
 - stdio MCP：python mcp_server/start_server.py
 - 本地铁路调度台（中/英双语）：python mcp_server/start_api.py -> http://127.0.0.1:8765/
 
+源码开发可选（安装前端依赖后另开终端）：npm --prefix ui/rail-map run dev -> http://127.0.0.1:5173/?view=network
+
 最新版本与更新日志请参考 GitHub Releases：https://github.com/BlackIce417/TPF2Mcp/releases
 GitHub 仓库与完整文档：https://github.com/BlackIce417/TPF2Mcp
 
@@ -21,6 +23,8 @@ Quick Start (from this Mod root, after pip install -r mcp_server/requirements.tx
 - MCP (Streamable HTTP): python mcp_server/start_http_server.py -> http://127.0.0.1:8766/mcp
 - stdio MCP: python mcp_server/start_server.py
 - Local Dispatch UI (ZH/EN): python mcp_server/start_api.py -> http://127.0.0.1:8765/
+
+Optional source development (after installing frontend dependencies, separate terminal): npm --prefix ui/rail-map run dev -> http://127.0.0.1:5173/?view=network
 
 Latest version & release notes: https://github.com/BlackIce417/TPF2Mcp/releases
 GitHub & Docs: https://github.com/BlackIce417/TPF2Mcp]]

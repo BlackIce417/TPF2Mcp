@@ -1,5 +1,7 @@
 #include "pch.h"
 #include "native_telemetry.h"
+#include "engine_barrier.h"
+#include <optional>
 #include "../../shared/native_telemetry_bridge.h"
 #include "../../shared/train_telemetry_protocol.h"
 #include <algorithm>
@@ -47,10 +49,11 @@ struct Memory {
     struct Region { uintptr_t start, end; };
     std::vector<Region> regions;
     PerfBreakdown* perf{};
+    bool time_checks{true};
     bool readable(const void* p, size_t size) {
-        int64_t t0 = perf ? qpc_now() : 0;
+        const int64_t t0 = perf && time_checks ? qpc_now() : 0;
         uintptr_t pos = reinterpret_cast<uintptr_t>(p), end = pos + size;
-        if (!pos || !size || end < pos) { if (perf) perf->memory_validation_ticks += qpc_now() - t0; return false; }
+        if (!pos || !size || end < pos) { if (t0) perf->memory_validation_ticks += qpc_now() - t0; return false; }
         while (pos < end) {
             auto it = std::upper_bound(regions.begin(), regions.end(), pos,
                 [](uintptr_t addr, const Region& r) { return addr < r.start; });
@@ -66,11 +69,11 @@ struct Memory {
             MEMORY_BASIC_INFORMATION m{};
             if (!VirtualQuery(reinterpret_cast<void*>(pos), &m, sizeof(m)) || m.State != MEM_COMMIT ||
                 (m.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
-                if (perf) perf->memory_validation_ticks += qpc_now() - t0;
+                if (t0) perf->memory_validation_ticks += qpc_now() - t0;
                 return false;
             }
             Region region{reinterpret_cast<uintptr_t>(m.BaseAddress), reinterpret_cast<uintptr_t>(m.BaseAddress) + m.RegionSize};
-            if (region.end <= pos) { if (perf) perf->memory_validation_ticks += qpc_now() - t0; return false; }
+            if (region.end <= pos) { if (t0) perf->memory_validation_ticks += qpc_now() - t0; return false; }
             auto ins = regions.insert(it, region);
             if (ins != regions.begin() && std::prev(ins)->end >= ins->start) {
                 auto prev = std::prev(ins);
@@ -85,7 +88,7 @@ struct Memory {
             }
             pos = region.end;
         }
-        if (perf) perf->memory_validation_ticks += qpc_now() - t0;
+        if (t0) perf->memory_validation_ticks += qpc_now() - t0;
         return true;
     }
     size_t vector_size(Vector v, size_t stride, size_t maximum) {
@@ -130,6 +133,7 @@ struct Json {
     std::string text;
     Json& raw(const char* s) { text += s; return *this; }
     Json& integer(int64_t n) { char b[32]; auto r = std::to_chars(b, b + sizeof(b), n); text.append(b, r.ptr); return *this; }
+    Json& sequence_number(uint64_t n) { char b[32]; auto r = std::to_chars(b, b + sizeof(b), n); text.append(b, r.ptr); return *this; }
     Json& number(double n) {
         if (!std::isfinite(n)) return raw("null");
         char b[64]; auto r = std::to_chars(b, b + sizeof(b), n); text.append(b, r.ptr); return *this;
@@ -150,6 +154,8 @@ using ContextFn = int (*)(Tpf2NativeTelemetryContext*);
 using SeedFn = size_t (*)(uint64_t, char*, size_t, uint64_t*);
 using PublishFn = int (*)(uint64_t, const char*, const char*, size_t);
 using RequestFn = void (*)(uint64_t);
+using TrainPublishFn = decltype(&tpf2_loader_native_train_publish);
+TrainPublishFn publish_train{};
 ContextFn get_context{}; SeedFn get_seed{}; PublishFn publish{}; RequestFn request{};
 uint64_t epoch{}, revision{}, sequence{};
 std::vector<char> seed, scratch(16 * 1024 * 1024);
@@ -175,6 +181,7 @@ bool bind() {
     auto c = reinterpret_cast<PublishFn>(GetProcAddress(module, "tpf2_loader_native_telemetry_publish"));
     auto d = reinterpret_cast<RequestFn>(GetProcAddress(module, "tpf2_loader_native_telemetry_request_metadata"));
     if (!a || !b || !c || !d) return false;
+    publish_train = reinterpret_cast<TrainPublishFn>(GetProcAddress(module, "tpf2_loader_native_train_publish"));
     get_seed = b; publish = c; request = d; get_context = a; return true;
 }
 template<class T> void range(const TrainTelemetryFrameHeader& h, uint32_t offset, uint32_t count) {
@@ -246,15 +253,286 @@ bool bounds(Memory& m, void* engine, uint32_t id, const Types& t, Bounds& out) {
         out.min.x <= out.max.x && out.min.y <= out.max.y && out.min.z <= out.max.z;
 }
 Vec3f center(Bounds b) { return {(b.min.x+b.max.x)*.5f, (b.min.y+b.max.y)*.5f, (b.min.z+b.max.z)*.5f}; }
-void prefix(Json& j, const Tpf2NativeTelemetryContext& c, const char* section, const char* kind) {
+void prefix(Json& j, const Tpf2NativeTelemetryContext& c, const char* section, const char* kind, uint64_t sample_sequence = 0) {
     j.raw("{\"schema_version\":1,\"collector_revision\":\"native-v1\",\"source_status\":\"ENGINE_OBSERVED_DYNAMIC\",\"write_command_sent\":false,\"section\":").string(section)
         .raw(",\"probe_kind\":").string(kind).raw(",\"session_id\":").string(c.session).raw(",\"generated_at\":").integer(std::time(nullptr))
-        .raw(",\"simulation_clock\":").raw(c.clock_json[0] ? c.clock_json : "{}")
+        .raw(",\"simulation_clock\":").raw(c.clock_json[0] ? c.clock_json : "{}");
+    if (sample_sequence) {
+        j.raw(",\"frame_binding_version\":2,\"sample_sequence\":").sequence_number(sample_sequence);
+    }
+    j
         .raw(",\"report_mode\":\"PERIODIC\",\"report_interval_updates\":1,\"report_interval_seconds\":0.2,\"report_interval_basis\":\"SIMULATION_UPDATES_NOT_WALL_TIME\",\"errors\":[],\"vehicles\":[");
 }
+struct Systems {
+    void* vehicle{};
+    void* terminal{};
+    void* vehicle_join{};
+    const char* reason{};
+};
+
+void* resolve_vehicle_join(Memory& m, void* engine, uintptr_t base) {
+    if (!m.readable(engine, 0x180)) return nullptr;
+    auto head = load<void*>(engine, 0x148);
+    auto count = load<size_t>(engine, 0x150);
+    if (!head || count == 0 || count > 4096 || !m.readable(head, 16)) return nullptr;
+    const uintptr_t want_ti = base + 0x41D7220;
+    const uintptr_t want_vt = base + 0x2F497D0;
+    auto node = load<void*>(head);
+    for (size_t i = 0; i < count && node && node != head; ++i) {
+        if (!m.readable(node, 32)) return nullptr;
+        if (load<uintptr_t>(node, 16) == want_ti) {
+            auto fam = load<void*>(node, 24);
+            if (!fam || reinterpret_cast<uintptr_t>(fam) % 8 || !m.readable(fam, 40)) return nullptr;
+            if (load<uintptr_t>(fam) != want_vt) return nullptr;
+            return static_cast<char*>(fam) + 16;
+        }
+        node = load<void*>(node);
+    }
+    return nullptr;
+}
+
+Systems resolve_systems(Memory& m, void* engine, uintptr_t base) {
+    if (!m.readable(engine, 64)) throw "ENGINE_UNREADABLE";
+    auto first = load<uintptr_t>(engine, 0x30), end = load<uintptr_t>(engine, 0x38);
+    if (!first || first % 8 || end <= first || (end-first) % 8 || end-first > 4096*8 ||
+        !m.readable(reinterpret_cast<void*>(first), end-first)) throw "INVALID_SYSTEM_ARRAY";
+    Systems out{};
+    unsigned vehicles = 0, terminals = 0;
+    for (auto it = first; it < end; it += 8) {
+        auto p = load<void*>(reinterpret_cast<void*>(it));
+        if (reinterpret_cast<uintptr_t>(p) % 8 || !m.readable(p, 8)) throw "INVALID_SYSTEM_ENTRY";
+        const auto vt = load<uintptr_t>(p);
+        if (vt == base + 0x30EC8C8) { ++vehicles; out.vehicle = p; }
+        if (vt == base + 0x30D4F10) { ++terminals; out.terminal = p; }
+    }
+    if (vehicles != 1) throw "VEHICLE_SYSTEM_NOT_UNIQUE";
+    if (terminals != 1) { out.terminal = nullptr; out.reason = "TERMINAL_SYSTEM_NOT_UNIQUE"; }
+    out.vehicle_join = resolve_vehicle_join(m, engine, base);
+    return out;
+}
+
+namespace waiting {
+using u64 = uint64_t;
+using u32 = uint32_t;
+using i32 = int32_t;
+constexpr size_t max_chain = 32;
+constexpr char key[] = "operational-telemetry-rail_waiting.json";
+struct Node {
+    u64 next, prev;
+    i32 line, stop;
+    u64 begin, end, limit;
+};
+struct Table {
+    u64 policy, head, size, begin, end, limit, mask, bucket_count;
+};
+struct Bucket { u64 first, last; };
+static_assert(sizeof(Node) == 48 && sizeof(Bucket) == 16 && sizeof(Table) == 64);
+
+
+struct Reader {
+    Memory& memory;
+    bool contains(u64 p, size_t size, size_t alignment) const {
+        return p && p % alignment == 0 && size && size <= UINTPTR_MAX - p &&
+            memory.readable(reinterpret_cast<void*>(p), size);
+    }
+    template<class T> bool read(u64 address, T& out) const {
+        if (!contains(address, sizeof(T), alignof(T))) return false;
+        out = load<T>(reinterpret_cast<void*>(address));
+        return true;
+    }
+};
+constexpr u64 field_hash(u32 n) {
+    u64 h = 0xcbf29ce484222325ULL;
+    for (int i = 0; i < 4; ++i) {
+        h = (h ^ (n & 255u)) * 0x100000001b3ULL;
+        n >>= 8;
+    }
+    return h;
+}
+constexpr u64 bucket(i32 line, i32 stop, u64 mask) {
+    const u64 a = field_hash(static_cast<u32>(line)) + 0x9e3779b9ULL;
+    const u64 b = field_hash(static_cast<u32>(stop));
+    return (a ^ (b + 0x9e3779b9ULL + (a << 6) + (a >> 2))) & mask;
+}
+
+
+struct Lookup {
+    Reader image;
+    i32 dimension{};
+    Table t{};
+    void init(void* system) {
+        const auto address = reinterpret_cast<uintptr_t>(system);
+        if (!image.contains(address, 0x88, 8) || !image.read(address + 0x30, dimension)
+            || dimension <= 0 || dimension > 256) throw "INVALID_CARGO_DIMENSION";
+        if (!image.read(address + 0x48, t) || !image.contains(t.head, sizeof(Node), 8)
+            || t.size > 1048576 || !t.bucket_count || t.bucket_count > 4194304
+            || (t.bucket_count & (t.bucket_count - 1)) || t.mask != t.bucket_count - 1
+            || t.begin > t.end || t.end > t.limit || t.limit % 8
+            || t.limit - t.begin > 4194304 * sizeof(Bucket)
+            || t.end - t.begin != sizeof(Bucket) * t.bucket_count
+            || !image.contains(t.begin, t.limit - t.begin, 8)) throw "INVALID_TERMINAL_TABLE";
+    }
+    std::optional<i32> passengers(i32 line, i32 stop) const {
+        const auto slot = bucket(line, stop, t.mask);
+        Bucket pair{};
+        if (!image.read(t.begin + slot * sizeof(Bucket), pair)) return {};
+        if (pair.first == t.head && pair.last == t.head) return 0;
+        if (pair.first == t.head || pair.last == t.head || !t.size) return {};
+        u64 pos = pair.first, prev = 0;
+        std::array<u64, max_chain> visited; // Only the initialized prefix is compared.
+        std::optional<i32> result;
+        for (u64 step = 0; step < max_chain && step < t.size; ++step) {
+            Node n{};
+            for (u64 i = 0; i < step; ++i) if (visited[i] == pos) return {};
+            visited[step] = pos;
+            if (pos == t.head || !image.read(pos, n) || n.prev == pos || (step && n.prev != prev)
+                || !image.contains(n.prev, sizeof(Node), 8) || !image.contains(n.next, sizeof(Node), 8)
+                || n.line <= 0 || n.stop < 0 || bucket(n.line, n.stop, t.mask) != slot
+                || n.begin > n.end || n.end > n.limit || n.limit % 4
+                || n.limit - n.begin > 4096 || !image.contains(n.begin, n.limit - n.begin, 4)
+                || n.end - n.begin != sizeof(i32) * static_cast<u64>(dimension)) return {};
+            i32 count{};
+            if (!image.read(n.begin, count) || count < 0) return {};
+            if (n.line == line && n.stop == stop) {
+                if (result) return {};
+                result = count;
+            }
+            if (pos == pair.last) {
+                for (u64 i = 0; i <= step; ++i) if (visited[i] == n.next) return {};
+                return result.value_or(0);
+            }
+            prev = pos;
+            pos = n.next;
+        }
+        return {};
+    }
+};
+
+struct Stats {
+    const char* status{"NOT_SAMPLED"};
+    int64_t ticks{}, millis{-1};
+    u32 lines{}, stops{};
+    Tpf2TrainReceipt receipt{};
+} stats;
+
+void token(Json& out, Tpf2TrainReceipt receipt) {
+    out.raw(",\"train_token\":[").integer(receipt.pid).raw(",").integer(receipt.generation)
+        .raw(",").sequence_number(receipt.publish_count).raw("]");
+}
+
+// All pointers below belong to the current callback. Outputs are owned bytes.
+// C++ objects requiring cleanup live outside the SEH boundary.
+struct Candidate {
+    Memory& m;
+    void* engine;
+    void* terminal;
+    int line_type;
+    const char* session;
+    const std::vector<char>& frame;
+    const TrainTelemetryFrameHeader& h;
+    std::vector<u32> lines;
+    Json out;
+
+    void encode() {
+        for (u32 i = 0; i < h.train_count; ++i) {
+            auto t = load<TrainWrapper>(frame.data(), h.trains_offset + i * sizeof(TrainWrapper));
+            if (!(t.flags & TrainPassenger) || !t.line_entity_id) continue;
+            if (t.line_entity_id > INT32_MAX) throw "INVALID_LINE_ID";
+            lines.push_back(static_cast<u32>(t.line_entity_id));
+        }
+        if (lines.empty()) throw "NO_PASSENGER_LINES";
+        std::sort(lines.begin(), lines.end());
+        lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
+        if (line_type < 0) {
+            using TypeFn = int (*)(void*, const void*);
+            auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+            const void* type = reinterpret_cast<void*>(base + 0x41D1470);
+            line_type = reinterpret_cast<TypeFn>(base + 0xD0A40)(static_cast<char*>(engine) + 72, &type);
+        }
+        Lookup lookup{{m}};
+        lookup.init(terminal);
+        out.text.reserve(4096);
+        out.raw("{\"schema_version\":1,\"frame_binding_version\":2,\"session_id\":").string(session)
+           .raw(",\"sample_sequence\":").sequence_number(h.sample_sequence)
+           .raw(",\"game_time\":").integer(stats.millis);
+        token(out, stats.receipt);
+        out.raw(",\"cargo_id\":0,\"status\":\"COMPLETE\",\"truncated\":false,\"queues\":[");
+        for (const u32 line : lines) {
+            auto component = m.component(engine, line, line_type, 40);
+            if (!component || reinterpret_cast<uintptr_t>(component) % 8) throw "LINE_COMPONENT_MISSING";
+            auto stops = load<Vector>(component);
+            if (stops.begin % 8 || stops.capacity < stops.begin || (stops.capacity-stops.begin) % 168)
+                throw "INVALID_LINE_VECTOR";
+            const auto n = m.vector_size(stops, 168, 65536);
+            if (!n || stats.stops + n > 131072) throw "INVALID_STOP_COUNT";
+            for (i32 i = 0; i < static_cast<i32>(n); ++i) {
+                if (auto reason = barrier::observer.blocked()) throw reason;
+                const auto number = lookup.passengers(static_cast<i32>(line), i);
+                if (!number) throw "INVALID_TERMINAL_BUCKET";
+                if (stats.stops++) out.raw(",");
+                out.raw("[").integer(line).raw(",").integer(i).raw(",").integer(*number).raw("]");
+            }
+            ++stats.lines;
+        }
+        out.raw("]}");
+    }
+};
+
+const char* guarded_encode(Candidate& c) {
+    __try { c.encode(); return nullptr; }
+    __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+               GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return "TERMINAL_MEMORY_FAULT";
+    }
+}
+void publish_frame(Candidate& c, uint64_t current_epoch) noexcept {
+    const auto start = qpc_now();
+    try {
+        stats.status = barrier::observer.blocked();
+        // Keep all range checks and hit/miss counts. The queue timer already
+        // includes them, so avoid two additional QPC calls per pointer.
+        struct TimingScope {
+            Memory& m;
+            bool previous;
+            ~TimingScope() { m.time_checks = previous; }
+        } restore{c.m, c.m.time_checks};
+        c.m.time_checks = false;
+        if (!stats.status) stats.status = guarded_encode(c);
+        stats.ticks = qpc_now() - start;
+        if (!stats.status) stats.status = barrier::observer.blocked();
+        if (!stats.status) stats.status = publish(current_epoch, key, c.out.text.data(), c.out.text.size())
+            ? "OK" : "QUEUE_PUBLICATION_REJECTED";
+    } catch (const char* reason) { stats.status = reason; }
+      catch (...) { stats.status = "QUEUE_EXCEPTION"; }
+    if (!stats.ticks) stats.ticks = qpc_now() - start;
+}
+
+void performance(Json& out, double elapsed_ms, bool post) {
+    const auto& obs = barrier::observer;
+    const auto cross = obs.cross.load(), switches = obs.switches.load();
+    out.raw(",\"collector_barrier\":").string(post ? "engine_step_post" : "after_vehicle_update_fallback")
+       .raw(",\"thread_observer_status\":").string(post ? "ACTIVE" : "DISABLED")
+       .raw(",\"sim_thread_id\":").integer(obs.owner.load())
+       .raw(",\"terminal_write_observations\":").sequence_number(obs.events.load())
+       .raw(",\"cross_thread_writes\":").sequence_number(cross)
+       .raw(",\"engine_step_thread_switches\":").sequence_number(switches)
+       .raw(",\"rail_waiting_status\":").string(cross || switches ? "THREAD_FUSE_TRIPPED" : stats.status)
+       .raw(",\"rail_waiting_lines\":").integer(stats.lines)
+       .raw(",\"rail_waiting_stops\":").integer(stats.stops)
+       .raw(",\"rail_waiting_ms\":");
+    if (stats.ticks) out.number(elapsed_ms); else out.raw("null");
+    if (stats.millis >= 0) out.raw(",\"game_time\":").integer(stats.millis);
+    if (stats.receipt.publish_count) token(out, stats.receipt);
+}
+}
+
 // All game pointer reads and serialization happen while the owning update is
 // current. Only owned byte buffers reach the Loader; no game pointers escape.
-void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTelemetryContext& c) {
+void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTelemetryContext& c,
+             const Systems* systems = nullptr, int line_type = -1) {
+    waiting::stats = {};
+    auto& queue = waiting::stats;
+    if (!systems) queue.status = barrier::observer.fallback.load();
     LARGE_INTEGER started{}, finished{}, frequency{};
     QueryPerformanceCounter(&started); QueryPerformanceFrequency(&frequency);
     Memory m;
@@ -267,6 +545,7 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     if (!game_time || !game_speed) throw "SIMULATION_CLOCK_UNAVAILABLE";
     int64_t millis = load<int64_t>(game_time);
     if (millis < 0 || millis > INT64_MAX / 1000) throw "INVALID_GAME_TIME";
+    queue.millis = millis;
     Json clock;
     clock.raw("{\"source_status\":\"ENGINE_COMPONENT\",\"game_time\":").integer(millis)
         .raw(",\"tick_count\":").integer(load<int>(game_time, 48)).raw(",\"update_count\":").integer(load<int>(game_time, 52))
@@ -278,7 +557,7 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     if (clock.text.size() >= sizeof(sampled.clock_json)) throw "CLOCK_JSON_TOO_LARGE";
     std::memcpy(sampled.clock_json, clock.text.c_str(), clock.text.size() + 1);
     if (!m.readable(system, 696)) throw "INVALID_SYSTEM";
-    void* joined = load<void*>(system, 8);
+    void* joined = (systems && systems->vehicle_join) ? systems->vehicle_join : load<void*>(system, 8);
     if (!m.readable(joined, 24)) throw "INVALID_VEHICLE_JOIN";
     Vector rows = load<Vector>(joined); size_t row_count = m.vector_size(rows, 8, 100000);
     std::vector<uint32_t> ids;
@@ -301,7 +580,7 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     Json positions, footprints;
     int64_t t_json_prefix = qpc_now();
     last_perf.vehicle_collection_ticks += t_json_prefix - t_stage;
-    prefix(positions, sampled, "vehicle_positions", "OPERATIONAL_VEHICLE_POSITION_FRAME");
+    prefix(positions, sampled, "vehicle_positions", "OPERATIONAL_VEHICLE_POSITION_FRAME", h.sample_sequence);
     prefix(footprints, sampled, "train_footprints", "OPERATIONAL_TRAIN_FOOTPRINT_FRAME");
     last_perf.json_serialization_ticks += qpc_now() - t_json_prefix;
     size_t trains_seen = 0;
@@ -337,6 +616,17 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
         positions.raw(",\"current_edge_param\":").number(valid_edge ? (edge.direction ? pos01 : 1 - pos01) : unknown)
             .raw(",\"speed_mps\":").number(speed).raw(",\"acceleration_mps2\":").number(accel).raw(",\"approaching_station\":");
         if (path) positions.boolean(load<uint8_t>(path, 88) != 0); else positions.raw("null");
+        // Typed fields already inside the checked 360-byte TransportVehicle.
+        // Remaining edges include the current edge. This is not a metric distance.
+        const auto door = load<uint8_t>(tv, 340);
+        positions.raw(",\"doors_open\":");
+        if (door <= 1) positions.boolean(door != 0); else positions.raw("null");
+        positions.raw(",\"time_until_close_doors\":").number(load<float>(tv, 268))
+            .raw(",\"user_stopped\":").boolean(load<uint8_t>(tv, 148) != 0)
+            .raw(",\"no_path\":").boolean(load<uint8_t>(tv, 328) != 0)
+            .raw(",\"remaining_path_edges\":");
+        if (valid_edge) positions.integer(static_cast<int64_t>(edge_count) - index);
+        else positions.raw("null");
         positions.raw("}");
         }
         int64_t t_tr0 = qpc_now();
@@ -525,22 +815,46 @@ void collect(void* system, void* engine, const Types& ty, const Tpf2NativeTeleme
     footprints.raw("],\"counts\":{\"vehicles\":").integer(trains_seen).raw("},\"duration_ms\":").number(duration).raw("}");
     int64_t t_pub0 = qpc_now();
     last_perf.json_serialization_ticks += t_pub0 - t_fin1;
-    if (!publish(c.epoch, "train-wrappers-v1.bin", frame.data(), frame.size()) ||
+    const bool receipted = systems && publish_train;
+    const bool binary_ok = receipted
+        ? publish_train(c.epoch, frame.data(), frame.size(), &queue.receipt) != 0
+        : publish(c.epoch, "train-wrappers-v1.bin", frame.data(), frame.size()) != 0;
+    if (binary_ok && receipted && queue.receipt.pid && queue.receipt.generation && queue.receipt.publish_count) {
+        positions.text.pop_back();
+        waiting::token(positions, queue.receipt);
+        positions.raw("}");
+    }
+    if (!binary_ok ||
         !publish(c.epoch, "operational-telemetry-vehicle_positions.json", positions.text.data(), positions.text.size()) ||
         !publish(c.epoch, "operational-telemetry-train_footprints.json", footprints.text.data(), footprints.text.size())) throw "PUBLICATION_REJECTED";
     last_perf.shared_memory_publish_ticks += qpc_now() - t_pub0;
+    if (systems) {
+        if (systems->reason) queue.status = systems->reason;
+        else if (!queue.receipt.pid || !queue.receipt.generation || !queue.receipt.publish_count)
+            queue.status = "LOADER_RECEIPT_UNAVAILABLE";
+        else if (ids.size() > 2048) queue.status = "POSITIONS_TRUNCATED";
+        else {
+            waiting::Candidate candidate{m, engine, systems->terminal, line_type, c.session, frame, h, {}, {}};
+            waiting::publish_frame(candidate, c.epoch);
+        }
+    }
     motion.clear();
     for (uint32_t i = 0; i < h.train_count; ++i) {
         auto t = load<TrainWrapper>(frame.data(), h.trains_offset + i * sizeof(TrainWrapper));
         if (std::isfinite(t.current_speed_mps)) motion.emplace(static_cast<uint32_t>(t.entity_id), Motion{t.current_speed_mps, h.sample_time_us});
     }
 }
-void sample(void* system, void* engine) {
+void sample(void* system, void* engine, Types (*resolve_types)(void*) = types,
+            uintptr_t module_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)), int line_type = -1) {
     if (!bind()) return;
     Tpf2NativeTelemetryContext c;
     if (!get_context(&c)) return;
     LARGE_INTEGER begin{}, end{}, frequency{}; QueryPerformanceCounter(&begin); QueryPerformanceFrequency(&frequency);
     const char* error = nullptr;
+    const bool post = system == nullptr;
+    waiting::stats = {};
+    last_perf = {};
+    quality = {};
     try {
         if (epoch != c.epoch) { epoch = c.epoch; revision = sequence = 0; seed.clear(); track_limits.clear(); cargo_weights.clear(); motion.clear(); passenger_unit_weight = unknown; }
         uint64_t next = revision;
@@ -566,7 +880,11 @@ void sample(void* system, void* engine) {
             seed.swap(incoming); revision = next;
         }
         if (seed.empty()) { request(c.epoch); return; }
-        collect(system, engine, types(engine), c);
+        if (post) {
+            Memory checks;
+            const auto systems = resolve_systems(checks, engine, module_base);
+            collect(systems.vehicle, engine, resolve_types(engine), c, &systems, line_type);
+        } else collect(system, engine, types(engine), c);
     } catch (const char* message) { error = message; } catch (...) { error = "NATIVE_TELEMETRY_EXCEPTION"; }
     QueryPerformanceCounter(&end);
     double total_ms = double(end.QuadPart - begin.QuadPart) * 1000 / frequency.QuadPart;
@@ -575,7 +893,9 @@ void sample(void* system, void* engine) {
     double hit_rate = total_lookups ? double(last_perf.memory_cache_hits) / double(total_lookups) : 1.0;
     Json status; status.raw("{\"schema_version\":1,\"source\":\"NATIVE_ENGINE_UPDATE\",\"session_id\":").string(c.session)
         .raw(",\"generated_at\":").integer(std::time(nullptr)).raw(",\"sample_sequence\":").integer(sequence)
-        .raw(",\"duration_ms\":").number(total_ms)
+        .raw(",\"duration_ms\":").number(total_ms);
+    waiting::performance(status, to_ms(waiting::stats.ticks), post);
+    status
         .raw(",\"breakdown\":{\"memory_validation_ms\":").number(to_ms(last_perf.memory_validation_ticks))
         .raw(",\"virtual_query_count\":").integer(last_perf.virtual_query_count)
         .raw(",\"memory_cache_hit_rate\":").number(hit_rate)
@@ -605,7 +925,7 @@ void guarded_sample(void* system, void* engine) {
     __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { faulted = true; }
 }
 }
-void after_vehicle_update(void* system, void* engine, int, float) noexcept {
+static void run_sample(void* system, void* engine) noexcept {
     if (!TryAcquireSRWLockExclusive(&sample_lock)) return;
     if (!faulted) {
         try {
@@ -621,5 +941,11 @@ void after_vehicle_update(void* system, void* engine, int, float) noexcept {
         } catch (...) { faulted = true; }
     }
     ReleaseSRWLockExclusive(&sample_lock);
+}
+void after_vehicle_update(void* system, void* engine, int, float) noexcept {
+    if (!barrier::observer.enabled.load()) run_sample(system, engine);
+}
+void barrier::after_step(void* engine) noexcept {
+    run_sample(nullptr, engine);
 }
 }

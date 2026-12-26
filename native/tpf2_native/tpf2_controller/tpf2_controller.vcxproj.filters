@@ -61,6 +61,8 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="telemetry\engine_barrier.cpp"><Filter>telemetry</Filter></ClCompile>
+    <ClInclude Include="telemetry\engine_barrier.h"><Filter>telemetry</Filter></ClInclude>
     <ClCompile Include="telemetry\native_telemetry.cpp"><Filter>telemetry</Filter></ClCompile>
     <ClInclude Include="telemetry\native_telemetry.h"><Filter>telemetry</Filter></ClInclude>
   </ItemGroup>

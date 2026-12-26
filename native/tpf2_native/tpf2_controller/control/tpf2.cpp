@@ -3,6 +3,7 @@
 #include "../ipc/native_ipc.h"
 #include "../../shared/native_command_ipc.h"
 #include "train_motion.h"
+#include "../telemetry/engine_barrier.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -1006,15 +1007,26 @@ static uint32_t dispatch_command(const Tpf2CommandSlot *command, char *detail, s
         return TPF2_COMMAND_OK;
     case TPF2_CMD_GET_CAPABILITIES:
         if (command->payload_size) return TPF2_COMMAND_INVALID_PAYLOAD;
+#ifdef TPF2_TICKET_SHADOW
+        strncpy_s(detail, detail_size, "v2;transaction;speed;ticket_shadow;train_movement_experimental;movement_return_check", _TRUNCATE);
+#else
         strncpy_s(detail, detail_size, "v2;transaction;speed;station;routing;path;train_movement_experimental;movement_return_check", _TRUNCATE);
+#endif
         return TPF2_COMMAND_OK;
     case TPF2_CMD_BEGIN_TRANSACTION: return begin_transaction(command);
     case TPF2_CMD_COMMIT_TRANSACTION: return commit_transaction(command);
     case TPF2_CMD_ABORT_TRANSACTION: return abort_transaction(command);
     case TPF2_CMD_UPSERT_SPEED_RULE: return upsert_speed_rule(command);
+#ifdef TPF2_TICKET_SHADOW
+    case TPF2_CMD_UPSERT_STATION_RULE:
+    case TPF2_CMD_UPSERT_ROUTING_RULE:
+    case TPF2_CMD_UPSERT_PATH_RULE:
+        return TPF2_COMMAND_UNKNOWN_OPCODE;
+#else
     case TPF2_CMD_UPSERT_STATION_RULE: return upsert_station_rule(command);
     case TPF2_CMD_UPSERT_ROUTING_RULE: return upsert_routing_rule(command);
     case TPF2_CMD_UPSERT_PATH_RULE: return upsert_path_rule(command);
+#endif
     case TPF2_CMD_MOVE_TRAIN_DISTANCE:
     case TPF2_CMD_MOVE_TRAIN_ROUTE:
     case TPF2_CMD_RELEASE_TRAIN_MOVEMENT:
@@ -1431,6 +1443,7 @@ static int install_hooks(void)
     static const unsigned char speed_expected[15] = {
         0x48, 0x8b, 0xc4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00
     };
+#ifndef TPF2_TICKET_SHADOW
     static const unsigned char path_cost_expected[16] = {
         0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x38, 0xf3, 0x0f, 0x10, 0x41, 0x74, 0x4c, 0x8b, 0xfa
     };
@@ -1444,6 +1457,7 @@ static int install_hooks(void)
     static const unsigned char person_expected[15] = {
         0x48, 0x8b, 0xc4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
     };
+#endif
 
     unsigned char *base = reinterpret_cast<unsigned char *>(GetModuleHandleW(nullptr));
     if (!readable(base, sizeof(IMAGE_DOS_HEADER)))
@@ -1481,6 +1495,7 @@ static int install_hooks(void)
         {base + SPEED_RVA, speed_expected, sizeof(speed_expected),
          reinterpret_cast<void *>(&speed_hook_entry), reinterpret_cast<void **>(&original_speed),
          "SPEED_SIGNATURE_MISMATCH"},
+#ifndef TPF2_TICKET_SHADOW
         {base + PATH_COST_RVA, path_cost_expected, sizeof(path_cost_expected),
          reinterpret_cast<void *>(&path_cost_hook), reinterpret_cast<void **>(&original_path_cost),
          "PATH_COST_SIGNATURE_MISMATCH"},
@@ -1493,6 +1508,7 @@ static int install_hooks(void)
         {base + PERSON_ASSIGN_RVA, person_expected, sizeof(person_expected),
          reinterpret_cast<void *>(&person_assign_hook), reinterpret_cast<void **>(&original_person_assign),
          "PERSON_ASSIGN_SIGNATURE_MISMATCH"}
+#endif
     };
 
     for (const HookSpec& hook : hooks)
@@ -1513,7 +1529,12 @@ static int install_hooks(void)
         write_status("DISABLED", cleaned ? "TRAIN_MOTION_SIGNATURE_MISMATCH" : "PARTIAL_HOOK_CLEANUP_FAILED");
         return 0;
     }
+    native_telemetry::barrier::install();
+#ifdef TPF2_TICKET_SHADOW
+    write_status("ACTIVE", "TICKET_SHADOW_NO_ROUTING_HOOKS");
+#else
     write_status("ACTIVE", "VERSION_LOCKED_STATION_AND_PATH_CONTROL_HOOKS");
+#endif
     return 1;
 }
 

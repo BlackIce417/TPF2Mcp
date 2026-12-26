@@ -5,6 +5,7 @@ EXPORTS
     tpf2_loader_native_telemetry_seed
     tpf2_loader_native_telemetry_publish
     tpf2_loader_native_telemetry_request_metadata
+    tpf2_loader_native_train_publish
     luaopen_tpf2_loader
     tpf2_loader_lua_start
     tpf2_loader_lua_publish_json

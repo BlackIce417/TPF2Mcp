@@ -3,6 +3,7 @@
 #include "train_motion.h"
 #include "train_motion_math.h"
 #include "../telemetry/native_telemetry.h"
+#include "../telemetry/engine_barrier.h"
 #include "../ipc/loader_session.h"
 #include <algorithm>
 #include <array>
@@ -645,7 +646,8 @@ void vehicle_update(void* system, void* engine, int count, float dt)
         ReleaseSRWLockExclusive(&jobs_lock);
     }
     original_vehicle_update(system, engine, count, dt);
-    if (!manager.is_draining()) native_telemetry::after_vehicle_update(system, engine, count, dt);
+    if (!manager.is_draining() && !native_telemetry::barrier::observer.enabled.load())
+        native_telemetry::after_vehicle_update(system, engine, count, dt);
 }
 void status(const Job& job, char* detail, size_t capacity)
 {

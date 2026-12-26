@@ -603,9 +603,10 @@ function M.load(value)
     train_wrapper_probe_published = false
     world_publication, network_refresh_pending = { status = "PENDING" }, true
     operations.load_state(value)
-    if native_loader.available then
-        -- Loader outlives the save. Invalidate its old heartbeat immediately,
-        -- before the first update can publish the new world's inventories.
+    -- Both Lua VMs receive load(), including repeated GUI refreshes. Only
+    -- simulation update calls M.start(). On a fresh VM the first tick owns
+    -- initial publication. An already running simulation must invalidate now.
+    if native_loader.available and started then
         local loading = heartbeat()
         loading.bridge_ready, loading.lifecycle = false, "LOADING"
         write_json("heartbeat.json", loading)
