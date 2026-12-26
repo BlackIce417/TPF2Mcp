@@ -28,7 +28,7 @@ void on_step_snapshot(
     const std::vector<WaitingInput>& waiting_queues) noexcept;
 
 // Called from SimEntityAtTerminalSystem::EntityAdded / EntityToBeRemoved hooks on sim thread.
-void on_terminal_added(void* engine, void* entity_ptr) noexcept;
+void on_terminal_added(void* system, void* engine, void* entity_ptr) noexcept;
 void on_terminal_removed(void* entity_ptr) noexcept;
 
 // Builds JSON status payload for operational-telemetry-ticketing_status.json.

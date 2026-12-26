@@ -74,7 +74,7 @@ using PfMoveAssignFn = void* (*)(void*, void*);
 using VecDtorFn = void (*)(void*);
 using CacheDtorFn = void (*)(void*);
 using HasCompFn = unsigned char (*)(const void*, const uint32_t*, void*);
-using GetSeatCompFn = void* (*)(const void*, const uint32_t*);
+using GetSeatCompFn = void* (*)(const void*, const uint32_t*, int32_t);
 
 struct EngineBindings {
     uintptr_t base{};
@@ -468,13 +468,15 @@ int64_t pf_loop_hook(void* pool, void* ctx, int32_t total_tasks, int32_t chunk, 
     return result;
 }
 
-bool guarded_read_seat(void* engine, void* entity_ptr, uint32_t& entity_id,
+bool guarded_read_seat(void* system, void* engine, uint32_t entity_id,
                        uint32_t& line_id, int32_t& stop_index) noexcept
 {
     __try {
-        if (!engine || !entity_ptr || !g_api.get_seat) return false;
-        entity_id = *reinterpret_cast<const uint32_t*>(entity_ptr);
-        void* seat = g_api.get_seat(engine, &entity_id);
+        if (!system || !engine || !g_api.get_seat) return false;
+        const int32_t seat_cti = *reinterpret_cast<const int32_t*>(
+            static_cast<const unsigned char*>(system) + 136);
+        if (seat_cti < 0) return false;
+        void* seat = g_api.get_seat(engine, &entity_id, seat_cti);
         if (!seat) return false;
         line_id = *reinterpret_cast<const uint32_t*>(seat);
         stop_index = *reinterpret_cast<const int32_t*>(static_cast<const unsigned char*>(seat) + 4);
@@ -642,11 +644,19 @@ void on_step_snapshot(
     ReleaseSRWLockExclusive(&g_ledger_lock);
 }
 
-void on_terminal_added(void* engine, void* entity_ptr) noexcept {
+void on_terminal_added(void* system, void* engine, void* entity_ptr) noexcept {
     if (!g_installed.load(std::memory_order_acquire) || g_faulted.load(std::memory_order_acquire)) return;
-    uint32_t entity_id = 0, line_id = 0;
+    uint32_t entity_id = 0;
+    if (!guarded_read_entity(entity_ptr, entity_id)) return;
+    bool has_pending = false;
+    AcquireSRWLockShared(&g_ledger_lock);
+    has_pending = g_ledger.has_pending_reservation(entity_id);
+    ReleaseSRWLockShared(&g_ledger_lock);
+    if (!has_pending) return;
+
+    uint32_t line_id = 0;
     int32_t stop_index = -1;
-    if (!guarded_read_seat(engine, entity_ptr, entity_id, line_id, stop_index)) return;
+    if (!guarded_read_seat(system, engine, entity_id, line_id, stop_index)) return;
     AcquireSRWLockExclusive(&g_ledger_lock);
     try {
         g_ledger.on_terminal_entity_added(entity_id, line_id, stop_index);
@@ -658,6 +668,12 @@ void on_terminal_removed(void* entity_ptr) noexcept {
     if (!g_installed.load(std::memory_order_acquire) || g_faulted.load(std::memory_order_acquire)) return;
     uint32_t entity_id = 0;
     if (!guarded_read_entity(entity_ptr, entity_id)) return;
+    bool has_res = false;
+    AcquireSRWLockShared(&g_ledger_lock);
+    has_res = g_ledger.has_reservation(entity_id);
+    ReleaseSRWLockShared(&g_ledger_lock);
+    if (!has_res) return;
+
     AcquireSRWLockExclusive(&g_ledger_lock);
     try {
         g_ledger.on_terminal_entity_removed(entity_id);

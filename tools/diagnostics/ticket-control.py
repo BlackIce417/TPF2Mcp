@@ -59,13 +59,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         reply = ipc.send_command(ipc.CMD_SET_TICKETING_CONFIG, payload)
         print(json.dumps({"command": "SET_TICKETING_CONFIG", "reply": reply}, ensure_ascii=False, indent=2))
-        if not reply.get("ok"):
+        if reply.get("result") != 0:
             return 1
 
     if args.ping:
         reply = ipc.send_command(ipc.CMD_GET_TICKETING_STATUS, b"")
         print(json.dumps({"command": "GET_TICKETING_STATUS", "reply": reply}, ensure_ascii=False, indent=2))
-        if not reply.get("ok"):
+        if reply.get("result") != 0:
             return 1
 
     if args.watch > 0:

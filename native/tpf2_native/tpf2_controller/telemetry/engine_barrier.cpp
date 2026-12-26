@@ -51,12 +51,14 @@ template<Notify* Original>
 void notify(void* system, void* engine, void* entities) {
     auto guard = DetourManager::Instance().adopt_hook_call();
     const DWORD tid = GetCurrentThreadId();
-    Observer::WriteScope scope(observer, tid);
-    (*Original)(system, engine, entities);
+    {
+        Observer::WriteScope scope(observer, tid);
+        (*Original)(system, engine, entities);
+    }
     const DWORD sim = observer.owner.load(std::memory_order_acquire);
     if (sim && tid == sim && !observer.blocked()) {
         if constexpr (Original == &original_add) {
-            if (auto cb = terminal_added_cb.load(std::memory_order_acquire)) cb(engine, entities);
+            if (auto cb = terminal_added_cb.load(std::memory_order_acquire)) cb(system, engine, entities);
         } else if constexpr (Original == &original_remove) {
             if (auto cb = terminal_removed_cb.load(std::memory_order_acquire)) cb(entities);
         }

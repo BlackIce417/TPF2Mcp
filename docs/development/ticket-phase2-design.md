@@ -101,3 +101,17 @@ OD 上限取同车连续各段 F 的最小值。不同 OD 的独立上限不可�
    全程无超卖、无丢失原路径、无非铁路介入。影子模式零写入不能替代实际提交闭环证明。
 4. 在离线测试宿主核验版本不符、任一字节不符、不支持指令、页满、部分安装失败和全部重载入口。
    任何门未过继续只读。候车协议和实机判据见 [影子评估](ticket-shadow.md)。
+
+## Phase 2 实机验收记录（武汉存档）
+
+- **二进制门禁**：`TransportFever2.exe` SHA-256 `782b904a8f7bbdac1f7a18528f1a5c778691e5aa3087c37c351bf6912585175c`；`tpf2_controller.dll`（`TicketShadow=true`）SHA-256 `299CDF9A3DDF8B9F76B51ADA4E22986B8F1EAF6402F6E5B053C295DFF8FAFBB5`。
+- **实机暴露并修复的两个缺陷**：
+  1. `engine_barrier.cpp` 中 `Observer::WriteScope` 覆盖了 `!observer.blocked()` 检查，导致 `EntityAdded / EntityToBeRemoved` 预约回调恒被 `"WRITER_ACTIVE"` 屏蔽；已将 `WriteScope` 收敛到原函数调用块内。
+  2. `sub_1400C6040`（`GetComponent<SimEntityAtTerminal>`）实际需要第三寄存器参数 `r8d = m_seatCti`（`[system + 0x88]`）；已透传 `system` 并补全第三参数，同时通过共享锁快速过滤避免对非预约/货运实体查询组件。
+- **阶段 A（影子标定）**：4/4 二次寻路命中，平行走廊实测代价比 `0.91x–1.48x`（如 `L45756→L30981`、`L483732→L427874`），据此选用实机参数 `k=1.50, Δmax=450, ε=1.0`。
+- **阶段 B1 + B2（全网 ACTIVE 实机验收，21 条客运铁路线 / 62 对平行 OD）**：
+  - 累计验证 `L483732→L427874`、`L30981→L45756`、`L32936→L427874` 等多条走廊实机路径替换（前序长测 7 次改派，最终闭环测 1 次改派），并准确拦截跨走廊改线（`CORRIDOR_OD_MISMATCH`）。
+  - **预约账本完整闭环**：创建 `196` 条预约（源线 `195` + 分流 `1`），其中 `50` 条命中 `EntityAdded` 转入 `Waiting`（`48` 在站候车 + `2` 命中 `EntityToBeRemoved` 上车后核销释放），`146` 处于步行进站 `Pending`；守恒 `146 + 48 + 2 == 196`，零取消、零超卖、零重复预约。
+  - **5 帧联合遥测校验**：`rail_waiting_status=OK (5/5)`、`strong_frames=5/5`、`heartbeat_ok_frames=5/5`、`native_queue_frames=5/5`、`cross_thread_writes=0`、`doors_unverified=0`。
+  - **性能开销**：`392` 个寻路批次 / `5,715` 名旅客累计耗时 `3.65 ms`（均值 `0.0093 ms/批`，最大 `0.8837 ms`），游戏进程全程稳定无崩溃。
+  - **当前默认策略**：DLL 启动默认保持只读 `SHADOW` 模式并锁定 `sticky_resident=true`；需通过 `tools/diagnostics/ticket-control.py --mode active --k 1.50 --delta-max 450 --epsilon 1.0` 显式启用主动分流。

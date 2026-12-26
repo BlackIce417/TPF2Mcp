@@ -197,6 +197,8 @@ public:
         const std::vector<WaitingInput>& waiting_queues);
 
     // Lifecycle hooks (called on sim thread).
+    bool has_pending_reservation(uint32_t entity_id) const noexcept;
+    bool has_reservation(uint32_t entity_id) const noexcept;
     void on_entity_repath(uint32_t entity_id);
     void on_terminal_entity_added(uint32_t entity_id, uint32_t actual_line, int32_t actual_stop);
     void on_terminal_entity_removed(uint32_t entity_id);

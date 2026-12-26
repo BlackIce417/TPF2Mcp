@@ -468,6 +468,15 @@ void BPlusLedger::on_entity_repath(uint32_t entity_id) {
     }
 }
 
+bool BPlusLedger::has_pending_reservation(uint32_t entity_id) const noexcept {
+    auto it = reservations_.find(entity_id);
+    return it != reservations_.end() && it->second.state == ReservationState::Pending;
+}
+
+bool BPlusLedger::has_reservation(uint32_t entity_id) const noexcept {
+    return reservations_.find(entity_id) != reservations_.end();
+}
+
 void BPlusLedger::on_terminal_entity_added(uint32_t entity_id, uint32_t actual_line, int32_t actual_stop) {
     auto it = reservations_.find(entity_id);
     if (it == reservations_.end()) return;
