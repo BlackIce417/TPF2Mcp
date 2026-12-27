@@ -123,10 +123,124 @@ def _extract_world_catalog(world: dict[str, Any] | None) -> tuple[dict[int, str]
     return line_names, station_names, rail_lines, groups_catalog
 
 
+def _direction_terminal(stop_names: list[str], stop_index: int) -> tuple[str, bool]:
+    """Infer turnaround terminal station (or loop next stop) for a directed stop_index."""
+    n = len(stop_names)
+    if n < 2 or not (0 <= stop_index < n):
+        return "", False
+    seen = {stop_names[stop_index]}
+    last = stop_names[stop_index]
+    for step in range(1, n):
+        cand = stop_names[(stop_index + step) % n]
+        if cand in seen:
+            return last, False
+        seen.add(cand)
+        last = cand
+    if n == 2:
+        return last, False
+    return stop_names[(stop_index + 1) % n], True
+
+
+def _extract_world_meta(world: dict[str, Any] | None) -> tuple[dict[int, list[str]], dict[int, float]]:
+    """Extract ordered stop station names and frequency_seconds per line from state.json."""
+    if not isinstance(world, dict):
+        return {}, {}
+    station_names: dict[int, str] = {}
+    for sg in world.get("station_groups") or world.get("stations") or []:
+        if not isinstance(sg, dict):
+            continue
+        gid = sg.get("entity_id") or sg.get("id") or sg.get("station_group_id")
+        if isinstance(gid, int) and gid > 0:
+            station_names[gid] = str(sg.get("name") or f"SG#{gid}")
+
+    line_stop_names: dict[int, list[str]] = {}
+    line_freq: dict[int, float] = {}
+    for ln in world.get("lines") or []:
+        if not isinstance(ln, dict):
+            continue
+        lid = ln.get("entity_id") or ln.get("id")
+        if not isinstance(lid, int) or lid <= 0:
+            continue
+        freq = ln.get("frequency_seconds")
+        if isinstance(freq, (int, float)) and math.isfinite(freq) and freq > 0:
+            line_freq[lid] = float(freq)
+        names: list[str] = []
+        for s in ln.get("stops") or []:
+            if isinstance(s, dict):
+                gid = s.get("station_group_id") or s.get("group_id") or s.get("station_id")
+                sname = s.get("station_group_name") or s.get("station_name") or s.get("name")
+                if not sname and isinstance(gid, int):
+                    sname = station_names.get(gid)
+                names.append(str(sname or "?"))
+            elif isinstance(s, int):
+                names.append(station_names.get(s, f"SG#{s}"))
+        if names:
+            line_stop_names[lid] = names
+    return line_stop_names, line_freq
+
+
+def _compute_stop_eta(
+    *,
+    stop_index: int,
+    stop_count: int,
+    vehicle_id: int | None,
+    leg_seconds: float,
+    pos_by_id: dict[int, dict[str, Any]],
+    edge_progress_by_id: dict[int, tuple[int, int]],
+) -> tuple[str, int | None, float | None]:
+    """Compute honest live ETA for the next arriving train at (line, stop_index)."""
+    if not vehicle_id or vehicle_id not in pos_by_id or stop_count < 2 or not (0 <= stop_index < stop_count):
+        return "UNKNOWN", None, None
+    vp = pos_by_id[vehicle_id]
+    if vp.get("user_stopped") is True or vp.get("no_path") is True:
+        return "STOPPED", None, None
+    t_stop = vp.get("stop_index")
+    raw_st = vp.get("raw_state")
+    if type(t_stop) is not int or not (0 <= t_stop < stop_count) or type(raw_st) is not int:
+        return "UNKNOWN", None, None
+    doors = vp.get("doors_open")
+    t_close = vp.get("time_until_close_doors")
+    close_s = float(t_close) if isinstance(t_close, (int, float)) and math.isfinite(t_close) and t_close > 0 else None
+
+    delta = (stop_index - t_stop) % stop_count
+    if delta == 0 and raw_st == 2 and doors is True:
+        return "ARRIVED", 0, close_s
+
+    if leg_seconds <= 0:
+        return "UNKNOWN", None, close_s
+
+    if raw_st == 2 and doors is True:
+        cur_rem = close_s if close_s is not None else 10.0
+        eta = max(1, int(round(cur_rem + delta * leg_seconds)))
+        return "ESTIMATED", eta, close_s
+    if raw_st == 2 and doors is False:
+        legs_after = (stop_index - (t_stop + 1)) % stop_count
+        eta = max(1, int(round((legs_after + 1) * leg_seconds)))
+        return "ESTIMATED", eta, None
+
+    # Moving / approaching target t_stop
+    prog = edge_progress_by_id.get(vehicle_id)
+    if prog and prog[1] > 0 and 0 <= prog[0] < prog[1]:
+        rem_frac = max(0.05, min(1.0, (prog[1] - prog[0]) / prog[1]))
+    elif vp.get("approaching_station"):
+        rem_frac = 0.15
+    else:
+        rem_frac = 0.5
+    eta = max(1, int(round((rem_frac + delta) * leg_seconds)))
+    if delta == 0 and eta <= 15:
+        return "ARRIVING", eta, None
+    return "ESTIMATED", eta, None
+
+
 def _build_corridor_view(
     frame: dict[str, Any],
     line_names: dict[int, str],
     station_names: dict[int, str],
+    *,
+    line_stop_names: dict[int, list[str]] | None = None,
+    line_freq: dict[int, float] | None = None,
+    pos_by_id: dict[int, dict[str, Any]] | None = None,
+    edge_progress_by_id: dict[int, tuple[int, int]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build clean UI/MCP corridor & stop-visit summaries from a live ticket_shadow frame."""
     stop_visits_raw = frame.get("stop_visits") or []
@@ -134,12 +248,24 @@ def _build_corridor_view(
     waiting_by_line_station: dict[tuple[int, str], int] = {}
     stop_visits: list[dict[str, Any]] = []
 
+    l_stops = line_stop_names or {}
+    l_freq = line_freq or {}
+    p_map = pos_by_id or {}
+    e_map = edge_progress_by_id or {}
+
+    trains_per_line: dict[int, int] = {}
+    for vp in p_map.values():
+        vlid = vp.get("line_id")
+        if isinstance(vlid, int) and vlid > 0:
+            trains_per_line[vlid] = trains_per_line.get(vlid, 0) + 1
+
     for sv in stop_visits_raw:
         if not isinstance(sv, dict):
             continue
         lid = int(sv.get("line_id") or 0)
         sidx = sv.get("stop_index")
         station = str(sv.get("station") or "")
+        next_station = str(sv.get("destination") or "")
         waiting = int(sv.get("waiting") or 0)
         net_free = sv.get("net_free")
         if lid and isinstance(sidx, int):
@@ -147,16 +273,41 @@ def _build_corridor_view(
         if lid and station:
             key = (lid, station)
             waiting_by_line_station[key] = max(waiting_by_line_station.get(key, 0), waiting)
+
+        snames = l_stops.get(lid) or []
+        terminal, is_loop = _direction_terminal(snames, sidx) if isinstance(sidx, int) else ("", False)
+        if not terminal:
+            terminal = next_station
+
+        freq = l_freq.get(lid, 0.0)
+        n_stops = len(snames)
+        nt = max(1, trains_per_line.get(lid, 1))
+        leg_s = (freq * nt) / n_stops if (freq > 0 and n_stops >= 2) else 0.0
+        vid = sv.get("vehicle_id")
+        eta_status, eta_seconds, close_s = _compute_stop_eta(
+            stop_index=sidx if isinstance(sidx, int) else -1,
+            stop_count=n_stops,
+            vehicle_id=int(vid) if isinstance(vid, int) else None,
+            leg_seconds=leg_s,
+            pos_by_id=p_map,
+            edge_progress_by_id=e_map,
+        )
+
         stop_visits.append({
             "line_id": lid,
             "line_name": line_names.get(lid, f"L{lid}"),
             "stop_index": sidx,
             "station": station,
-            "destination": str(sv.get("destination") or ""),
-            "vehicle_id": sv.get("vehicle_id"),
+            "destination": next_station,
+            "terminal": terminal,
+            "is_loop": is_loop,
+            "vehicle_id": vid,
             "waiting": waiting,
             "net_free": net_free,
-            "ambiguous": sv.get("vehicle_id") is None and bool(sv.get("candidates")),
+            "eta_status": eta_status,
+            "eta_seconds": eta_seconds,
+            "time_until_close_doors": round(close_s, 1) if close_s is not None else None,
+            "ambiguous": vid is None and bool(sv.get("candidates")),
             "candidates": list(sv.get("candidates") or []),
         })
     stop_visits.sort(key=lambda s: (-(s["waiting"] or 0), s["net_free"] is not None, s["line_id"]))
@@ -290,8 +441,30 @@ class TicketingService:
             return None, "INVALID_TICKETING_STATUS_PAYLOAD"
         return data, None
 
+    def _read_eta_inputs(self) -> tuple[dict[int, dict[str, Any]], dict[int, tuple[int, int]]]:
+        pos_by_id: dict[int, dict[str, Any]] = {}
+        edge_progress_by_id: dict[int, tuple[int, int]] = {}
+        try:
+            pos = self._read_json(ticket_shadow.POSITIONS)
+            if isinstance(pos, dict):
+                for vp in pos.get("vehicles") or []:
+                    if isinstance(vp, dict) and isinstance(vp.get("entity_id"), int):
+                        pos_by_id[int(vp["entity_id"])] = vp
+        except Exception:
+            pass
+        if self._read_json is bus.read_json_channel:
+            try:
+                raw_bin = bus._read_bus_payload(bus.CHANNEL_KEY)
+                _, wrappers = ticket_shadow._totals(raw_bin)
+                for tw in wrappers:
+                    edge_progress_by_id[int(tw.entity_id)] = (int(tw.path_edge_index), int(tw.path_edge_count))
+            except Exception:
+                pass
+        return pos_by_id, edge_progress_by_id
+
     def _get_corridors_cached(
         self,
+        world: dict[str, Any] | None,
         line_names: dict[int, str],
         station_names: dict[int, str],
         *,
@@ -305,7 +478,17 @@ class TicketingService:
                     return corridors, stop_visits, summary, None
         try:
             frame = self._sample_live(1)
-            corridors, stop_visits, summary = _build_corridor_view(frame, line_names, station_names)
+            line_stop_names, line_freq = _extract_world_meta(world)
+            pos_by_id, edge_progress_by_id = self._read_eta_inputs()
+            corridors, stop_visits, summary = _build_corridor_view(
+                frame,
+                line_names,
+                station_names,
+                line_stop_names=line_stop_names,
+                line_freq=line_freq,
+                pos_by_id=pos_by_id,
+                edge_progress_by_id=edge_progress_by_id,
+            )
         except Exception as exc:
             return [], [], {}, str(exc)
         with self._lock:
@@ -386,7 +569,7 @@ class TicketingService:
         corridor_error: str | None = None
         if include_corridors:
             corridors, stop_visits, corridor_summary, corridor_error = self._get_corridors_cached(
-                line_names, station_names, force_refresh=force_refresh,
+                world, line_names, station_names, force_refresh=force_refresh,
             )
             if stop_visits:
                 controlled_ids = {int(s["line_id"]) for s in stop_visits if s.get("line_id")}
@@ -449,7 +632,7 @@ class TicketingService:
         world = self._read_world_safe()
         line_names, station_names, rail_lines, _ = _extract_world_catalog(world)
         corridors, stop_visits, summary, err = self._get_corridors_cached(
-            line_names, station_names, force_refresh=True,
+            world, line_names, station_names, force_refresh=True,
         )
         if err and not corridors and not stop_visits:
             raise RuntimeError(f"TICKETING_CORRIDORS_UNAVAILABLE: {err}")

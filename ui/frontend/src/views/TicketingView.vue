@@ -98,7 +98,7 @@ const filteredStops = computed(() => {
   return scopedStops.value.filter((s) => {
     if (onlyCongested.value && !(s.net_free === 0 || (s.waiting || 0) >= 50)) return false;
     if (!q) return true;
-    return `${s.line_name} ${s.station} ${s.destination}`.toLowerCase().includes(q);
+    return `${s.line_name} ${s.station} ${s.terminal || s.destination}`.toLowerCase().includes(q);
   });
 });
 
@@ -167,6 +167,27 @@ function formatSimTime(ms) {
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatEta(s) {
+  if (s.eta_status === 'ARRIVED') return { text: t('tkEtaArrived'), cls: 'eta-arrived' };
+  if (s.eta_status === 'ARRIVING') return { text: t('tkEtaArriving'), cls: 'eta-arriving' };
+  if (s.eta_status === 'STOPPED') return { text: t('tkEtaStopped'), cls: 'eta-stopped' };
+  const sec = s.eta_seconds;
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) {
+    return { text: '—', cls: 'eta-unk' };
+  }
+  const rounded = Math.round(sec);
+  if (rounded < 60) return { text: t('tkEtaSecOnly', { s: rounded }), cls: 'eta-soon' };
+  const m = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  if (m >= 10 || rem === 0) return { text: t('tkEtaMinOnly', { m }), cls: 'eta-normal' };
+  return { text: t('tkEtaMinSec', { m, s: rem }), cls: 'eta-normal' };
+}
+
+function formatTerminal(s) {
+  const name = s.terminal || s.destination || '—';
+  return s.is_loop ? t('tkLoopSuffix', { name }) : name;
 }
 
 function decisionLabel(d) {
@@ -332,25 +353,29 @@ onBeforeUnmount(() => {
                 <thead>
                   <tr>
                     <th v-if="selectedLineId === null">{{ t('tkColLine') }}</th>
-                    <th>{{ t('tkColStop') }}</th>
-                    <th>{{ t('tkColToward') }}</th>
+                    <th>{{ t('tkColFrom') }}</th>
+                    <th>{{ t('tkColTo') }}</th>
                     <th>{{ t('tkColWait') }}</th>
-                    <th>{{ t('tkColSrcSeats') }}</th>
+                    <th>{{ t('tkColNextSeats') }}</th>
+                    <th>{{ t('tkColEta') }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-if="!filteredStops.length">
-                    <td :colspan="selectedLineId === null ? 5 : 4" class="tk-empty">{{ t('tkNoRows') }}</td>
+                    <td :colspan="selectedLineId === null ? 6 : 5" class="tk-empty">{{ t('tkNoRows') }}</td>
                   </tr>
                   <tr v-for="s in filteredStops.slice(0, 120)" :key="`${s.line_id}-${s.stop_index}`">
                     <td v-if="selectedLineId === null" class="col-strong">{{ s.line_name }}</td>
                     <td>{{ s.station }}</td>
-                    <td class="muted">{{ s.destination }}</td>
+                    <td class="muted">{{ formatTerminal(s) }}</td>
                     <td class="col-num" :class="{ 'num-warn': (s.waiting || 0) >= 50 }">{{ s.waiting ?? 0 }}</td>
                     <td>
                       <span class="seat-pill" :class="s.net_free === 0 ? 'seat-full' : s.net_free > 0 ? 'seat-ok' : 'seat-unk'">
                         {{ s.net_free == null ? (s.ambiguous ? t('tkAmbiguous') : t('tkSeatPending')) : s.net_free === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: s.net_free }) }}
                       </span>
+                    </td>
+                    <td class="col-eta">
+                      <span class="eta-pill" :class="formatEta(s).cls">{{ formatEta(s).text }}</span>
                     </td>
                   </tr>
                 </tbody>
@@ -362,7 +387,7 @@ onBeforeUnmount(() => {
                     <th v-if="selectedLineId === null">{{ t('tkColLine') }}</th>
                     <th>{{ t('tkColOd') }}</th>
                     <th>{{ t('tkColWait') }}</th>
-                    <th>{{ t('tkColSrcSeats') }}</th>
+                    <th>{{ t('tkColNextSeats') }}</th>
                     <th>{{ t('tkColOtherLines') }}</th>
                   </tr>
                 </thead>
@@ -828,6 +853,48 @@ onBeforeUnmount(() => {
   background: var(--bg-subtle);
   color: var(--ink-muted);
   border-color: var(--border-subtle);
+}
+
+.col-eta {
+  white-space: nowrap;
+}
+
+.eta-pill {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.eta-arrived {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.eta-arriving {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  font-weight: 600;
+}
+
+.eta-soon {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.eta-stopped {
+  color: #9b1c1c;
+  font-weight: 600;
+}
+
+.eta-unk {
+  color: var(--ink-muted);
 }
 
 .tk-feed {
