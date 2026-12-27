@@ -441,9 +441,10 @@ class TicketingService:
             return None, "INVALID_TICKETING_STATUS_PAYLOAD"
         return data, None
 
-    def _read_eta_inputs(self) -> tuple[dict[int, dict[str, Any]], dict[int, tuple[int, int]]]:
+    def _read_eta_inputs(self) -> tuple[dict[int, dict[str, Any]], dict[int, tuple[int, int]], dict[int, dict[str, int]]]:
         pos_by_id: dict[int, dict[str, Any]] = {}
         edge_progress_by_id: dict[int, tuple[int, int]] = {}
+        fleet_by_line: dict[int, dict[str, int]] = {}
         try:
             pos = self._read_json(ticket_shadow.POSITIONS)
             if isinstance(pos, dict):
@@ -458,9 +459,16 @@ class TicketingService:
                 _, wrappers = ticket_shadow._totals(raw_bin)
                 for tw in wrappers:
                     edge_progress_by_id[int(tw.entity_id)] = (int(tw.path_edge_index), int(tw.path_edge_count))
+                    if tw.flags & bus.TrainFlags.PASSENGER:
+                        lid = int(tw.line_entity_id)
+                        if lid > 0:
+                            rec = fleet_by_line.setdefault(lid, {"trains": 0, "load": 0, "capacity": 0})
+                            rec["trains"] += 1
+                            rec["load"] += max(0, int(tw.passenger_count))
+                            rec["capacity"] += max(0, int(tw.passenger_capacity))
             except Exception:
                 pass
-        return pos_by_id, edge_progress_by_id
+        return pos_by_id, edge_progress_by_id, fleet_by_line
 
     def _get_corridors_cached(
         self,
@@ -469,17 +477,17 @@ class TicketingService:
         station_names: dict[int, str],
         *,
         force_refresh: bool = False,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], str | None]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[int, dict[str, int]], str | None]:
         now = time.monotonic()
         with self._lock:
             if not force_refresh and self._corridor_cache is not None:
-                ts, corridors, stop_visits, summary = self._corridor_cache
+                ts, corridors, stop_visits, summary, fleet_by_line = self._corridor_cache
                 if now - ts <= self._corridor_cache_ttl_s:
-                    return corridors, stop_visits, summary, None
+                    return corridors, stop_visits, summary, fleet_by_line, None
         try:
             frame = self._sample_live(1)
             line_stop_names, line_freq = _extract_world_meta(world)
-            pos_by_id, edge_progress_by_id = self._read_eta_inputs()
+            pos_by_id, edge_progress_by_id, fleet_by_line = self._read_eta_inputs()
             corridors, stop_visits, summary = _build_corridor_view(
                 frame,
                 line_names,
@@ -490,10 +498,10 @@ class TicketingService:
                 edge_progress_by_id=edge_progress_by_id,
             )
         except Exception as exc:
-            return [], [], {}, str(exc)
+            return [], [], {}, {}, str(exc)
         with self._lock:
-            self._corridor_cache = (time.monotonic(), corridors, stop_visits, summary)
-        return corridors, stop_visits, summary, None
+            self._corridor_cache = (time.monotonic(), corridors, stop_visits, summary, fleet_by_line)
+        return corridors, stop_visits, summary, fleet_by_line, None
 
     def get_status(self, *, include_corridors: bool = True, force_refresh: bool = False) -> dict[str, Any]:
         world = self._read_world_safe()
@@ -566,9 +574,10 @@ class TicketingService:
         corridors: list[dict[str, Any]] = []
         stop_visits: list[dict[str, Any]] = []
         corridor_summary: dict[str, Any] = {}
+        fleet_by_line: dict[int, dict[str, int]] = {}
         corridor_error: str | None = None
         if include_corridors:
-            corridors, stop_visits, corridor_summary, corridor_error = self._get_corridors_cached(
+            corridors, stop_visits, corridor_summary, fleet_by_line, corridor_error = self._get_corridors_cached(
                 world, line_names, station_names, force_refresh=force_refresh,
             )
             if stop_visits:
@@ -582,6 +591,11 @@ class TicketingService:
                     }
                     if controlled_groups:
                         groups_catalog = [g for g in groups_catalog if g["group_id"] in controlled_groups] or groups_catalog
+            for ln in rail_lines:
+                fl = fleet_by_line.get(ln["line_id"]) or {"trains": 0, "load": 0, "capacity": 0}
+                ln["trains"] = fl["trains"]
+                ln["load"] = fl["load"]
+                ln["capacity"] = fl["capacity"]
 
         result: dict[str, Any] = {
             "schema_version": int(raw.get("schema_version") or 1),
@@ -631,7 +645,7 @@ class TicketingService:
 
         world = self._read_world_safe()
         line_names, station_names, rail_lines, _ = _extract_world_catalog(world)
-        corridors, stop_visits, summary, err = self._get_corridors_cached(
+        corridors, stop_visits, summary, _, err = self._get_corridors_cached(
             world, line_names, station_names, force_refresh=True,
         )
         if err and not corridors and not stop_visits:

@@ -76,10 +76,24 @@ const busiestStop = computed(() => {
   return best && (best.waiting || 0) > 0 ? best : null;
 });
 
-const fullStopsCount = computed(() => scopedStops.value.filter((s) => s.net_free === 0).length);
+const scopedFleet = computed(() => {
+  const list = selectedLineId.value == null
+    ? linesCatalog.value
+    : linesCatalog.value.filter((ln) => ln.line_id === selectedLineId.value);
+  let trains = 0;
+  let load = 0;
+  let capacity = 0;
+  for (const ln of list) {
+    trains += Number(ln.trains || 0);
+    load += Number(ln.load || 0);
+    capacity += Number(ln.capacity || 0);
+  }
+  const pct = capacity > 0 ? Math.round((load / capacity) * 1000) / 10 : null;
+  return { trains, load, capacity, pct };
+});
 
-const divertableCongestedCount = computed(() =>
-  scopedCorridors.value.filter((c) => c.congested && c.has_parallel_seats).length,
+const totalNetworkTrains = computed(() =>
+  linesCatalog.value.reduce((acc, ln) => acc + Number(ln.trains || 0), 0),
 );
 
 const filteredCorridors = computed(() => {
@@ -112,11 +126,11 @@ const filteredDecisions = computed(() => {
 const headerSub = computed(() => {
   if (!available.value) return t('tkSubOffline');
   const lines = linesCatalog.value.length || status.value?.ledger?.controlled_lines || 0;
-  const full = stopVisits.value.filter((s) => s.net_free === 0).length;
+  const trains = totalNetworkTrains.value || status.value?.corridor_summary?.train_count || 0;
   if (isActive.value) {
-    return t('tkSubOn', { lines, congested: full, diverted: stats.value.active_diverted ?? 0 });
+    return t('tkSubOn', { lines, trains, diverted: stats.value.active_diverted ?? 0 });
   }
-  return t('tkSubOff', { lines, congested: full });
+  return t('tkSubOff', { lines, trains });
 });
 
 async function fetchStatus(manual = false) {
@@ -314,9 +328,14 @@ onBeforeUnmount(() => {
           </article>
 
           <article class="kpi-card">
-            <span class="kpi-label">{{ t('tkKpiCongLabel') }}</span>
-            <strong :class="{ 'num-warn': fullStopsCount > 0 }">{{ fullStopsCount }}</strong>
-            <small>{{ t('tkKpiCongSub', { n: divertableCongestedCount }) }}</small>
+            <span class="kpi-label">{{ t('tkKpiLoadLabel') }}</span>
+            <strong :class="{ 'num-warn': (scopedFleet.pct ?? 0) >= 85 }">
+              {{ scopedFleet.pct == null ? '—' : `${scopedFleet.pct.toFixed(1)}%` }}
+            </strong>
+            <small v-if="scopedFleet.capacity > 0">
+              {{ t('tkKpiLoadSub', { load: scopedFleet.load.toLocaleString(), cap: scopedFleet.capacity.toLocaleString(), trains: scopedFleet.trains }) }}
+            </small>
+            <small v-else>{{ t('tkKpiLoadNone') }}</small>
           </article>
 
           <article class="kpi-card">
@@ -371,7 +390,7 @@ onBeforeUnmount(() => {
                     <td class="col-num" :class="{ 'num-warn': (s.waiting || 0) >= 50 }">{{ s.waiting ?? 0 }}</td>
                     <td>
                       <span class="seat-pill" :class="s.net_free === 0 ? 'seat-full' : s.net_free > 0 ? 'seat-ok' : 'seat-unk'">
-                        {{ s.net_free == null ? (s.ambiguous ? t('tkAmbiguous') : t('tkSeatPending')) : s.net_free === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: s.net_free }) }}
+                        {{ s.net_free == null ? (s.ambiguous ? t('tkAmbiguous') : t('tkSeatPending')) : s.net_free }}
                       </span>
                     </td>
                     <td class="col-eta">
@@ -401,7 +420,7 @@ onBeforeUnmount(() => {
                     <td class="col-num" :class="{ 'num-warn': (c.source_waiting || 0) >= 50 }">{{ c.source_waiting ?? 0 }}</td>
                     <td>
                       <span class="seat-pill" :class="c.source_quota === 0 ? 'seat-full' : c.source_quota > 0 ? 'seat-ok' : 'seat-unk'">
-                        {{ c.source_quota == null ? t('tkSeatPending') : c.source_quota === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: c.source_quota }) }}
+                        {{ c.source_quota == null ? t('tkSeatPending') : c.source_quota }}
                       </span>
                     </td>
                     <td>
@@ -412,7 +431,7 @@ onBeforeUnmount(() => {
                           class="seat-pill"
                           :class="a.quota > 0 ? 'seat-ok' : a.quota === 0 ? 'seat-full' : 'seat-unk'"
                         >
-                          {{ a.line_name }} · {{ t('tkWaitUnit', { n: a.waiting ?? 0 }) }} · {{ a.quota == null ? t('tkSeatPending') : a.quota === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: a.quota }) }}
+                          {{ a.line_name }} · {{ t('tkWaitUnit', { n: a.waiting ?? 0 }) }} · {{ a.quota == null ? t('tkSeatPending') : t('tkTicketUnit', { n: a.quota }) }}
                         </span>
                       </div>
                     </td>
@@ -439,7 +458,7 @@ onBeforeUnmount(() => {
                   <span class="route-src">{{ d.src_line_name }}</span>
                   <span class="muted">→</span>
                   <span class="route-tgt">{{ d.tgt_line_name }}</span>
-                  <span v-if="d.q2 > 0" class="route-seats">{{ t('tkSeatUnit', { n: d.q2 }) }}</span>
+                  <span v-if="d.q2 > 0" class="route-seats">{{ d.q2 }}</span>
                 </div>
                 <div class="tk-feed-meta">
                   <span>{{ formatSimTime(d.t) }}</span>
