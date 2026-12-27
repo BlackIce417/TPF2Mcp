@@ -22,7 +22,6 @@ let activeController = null;
 const available = computed(() => Boolean(status.value?.available));
 const isActive = computed(() => String(status.value?.mode || '').toUpperCase() === 'ACTIVE');
 const stats = computed(() => status.value?.stats || {});
-const decisions = computed(() => status.value?.recent_decisions || []);
 const corridors = computed(() => status.value?.corridors || []);
 const stopVisits = computed(() => status.value?.stop_visits || []);
 const linesCatalog = computed(() => status.value?.lines_catalog || []);
@@ -101,7 +100,7 @@ const filteredCorridors = computed(() => {
   const q = tableQuery.value.trim().toLowerCase();
   return scopedCorridors.value.filter((c) => {
     if (!c.has_parallel) return false;
-    if (onlyCongested.value && !c.congested) return false;
+    if (onlyCongested.value && Number(c.source_waiting || 0) < 50) return false;
     if (!q) return true;
     const alts = (c.parallel_alternatives || []).map((a) => a.line_name).join(' ');
     return `${c.line_name} ${c.origin_name} ${c.dest_name} ${alts}`.toLowerCase().includes(q);
@@ -111,7 +110,7 @@ const filteredCorridors = computed(() => {
 const filteredStops = computed(() => {
   const q = tableQuery.value.trim().toLowerCase();
   const list = scopedStops.value.filter((s) => {
-    if (onlyCongested.value && !(s.net_free === 0 || (s.waiting || 0) >= 50)) return false;
+    if (onlyCongested.value && Number(s.waiting || 0) < 50) return false;
     if (!q) return true;
     return `${s.line_name} ${s.station} ${s.terminal || s.destination}`.toLowerCase().includes(q);
   });
@@ -125,13 +124,6 @@ const filteredStops = computed(() => {
       || (a.line_id - b.line_id)
       || (Number(a.stop_index ?? 0) - Number(b.stop_index ?? 0));
   });
-});
-
-const filteredDecisions = computed(() => {
-  if (selectedLineId.value == null) return decisions.value;
-  return decisions.value.filter(
-    (d) => d.src_line === selectedLineId.value || d.tgt_line === selectedLineId.value,
-  );
 });
 
 const headerSub = computed(() => {
@@ -213,25 +205,6 @@ function formatEta(s) {
 function formatTerminal(s) {
   const name = s.terminal || s.destination || '—';
   return s.is_loop ? t('tkLoopSuffix', { name }) : name;
-}
-
-function decisionLabel(d) {
-  if (d.action === 'ACTIVE_DIVERTED') return { text: t('tkActDiverted'), cls: 'pill-ok' };
-  if (d.action === 'SHADOW_WOULD_DIVERT') return { text: t('tkActShadow'), cls: 'pill-warn' };
-  const reason = String(d.reason || '');
-  if (reason.includes('DETOUR')) return { text: t('tkActDetour'), cls: 'pill-muted' };
-  if (reason.includes('MISMATCH')) return { text: t('tkActMismatch'), cls: 'pill-muted' };
-  if (reason.includes('MODE')) return { text: t('tkActModeGate'), cls: 'pill-muted' };
-  if (reason.includes('SEAT') || reason.includes('QUOTA')) return { text: t('tkActNoSeats'), cls: 'pill-muted' };
-  return { text: t('tkActRejected'), cls: 'pill-muted' };
-}
-
-function costDeltaLabel(d) {
-  if (typeof d.cost_ratio !== 'number' || !Number.isFinite(d.cost_ratio)) return '';
-  const pct = Math.round((d.cost_ratio - 1) * 100);
-  if (pct <= -2) return t('tkTimeFaster', { pct: Math.abs(pct) });
-  if (pct >= 2) return t('tkTimeSlower', { pct });
-  return t('tkTimeSame');
 }
 
 onMounted(() => {
@@ -334,7 +307,7 @@ onBeforeUnmount(() => {
 
       <!-- Right main area -->
       <div class="tk-main">
-        <!-- 3 player-oriented KPI cards -->
+        <!-- 2 player-oriented KPI cards -->
         <div class="tk-kpis">
           <article class="kpi-card">
             <span class="kpi-label">{{ t('tkKpiWaitLabel') }}</span>
@@ -353,18 +326,10 @@ onBeforeUnmount(() => {
             </small>
             <small v-else>{{ t('tkKpiLoadNone') }}</small>
           </article>
-
-          <article class="kpi-card">
-            <span class="kpi-label">{{ t('tkKpiDivLabel') }}</span>
-            <strong class="num-accent">{{ stats.active_diverted ?? 0 }}</strong>
-            <small>{{ t('tkKpiDivSub', { ovf: stats.source_overflows ?? 0 }) }}</small>
-          </article>
         </div>
 
-        <!-- Wide split: Corridors/Stops table + Recent Diversion Feed -->
-        <div class="tk-workspace-split">
-          <!-- Primary table panel -->
-          <section class="panel tk-table-panel">
+        <!-- Full-width table panel -->
+        <section class="panel tk-table-panel">
             <div class="tk-table-head">
               <div class="seg-group">
                 <button type="button" :class="{ active: activeTab === 'stops' }" @click="activeTab = 'stops'">
@@ -459,35 +424,7 @@ onBeforeUnmount(() => {
                 </tbody>
               </table>
             </div>
-          </section>
-
-          <!-- Right feed panel -->
-          <aside class="panel tk-feed">
-            <div class="tk-feed-head">
-              <h2>{{ t('tkFeedTitle') }}</h2>
-              <span class="muted">{{ filteredDecisions.length }}</span>
-            </div>
-            <p v-if="!filteredDecisions.length" class="tk-empty">{{ t('tkFeedEmpty') }}</p>
-            <ul v-else class="tk-feed-list">
-              <li v-for="(d, i) in filteredDecisions" :key="`${d.t}-${d.entity}-${i}`" class="tk-feed-item">
-                <div class="tk-feed-top">
-                  <strong class="tk-feed-od">{{ d.orig_name }} → {{ d.dest_name }}</strong>
-                  <span class="feed-pill" :class="decisionLabel(d).cls">{{ decisionLabel(d).text }}</span>
-                </div>
-                <div class="tk-feed-route">
-                  <span class="route-src">{{ d.src_line_name }}</span>
-                  <span class="muted">→</span>
-                  <span class="route-tgt">{{ d.tgt_line_name }}</span>
-                  <span v-if="d.q2 > 0" class="route-seats">{{ d.q2 }}</span>
-                </div>
-                <div class="tk-feed-meta">
-                  <span>{{ formatSimTime(d.t) }}</span>
-                  <span v-if="costDeltaLabel(d)">{{ costDeltaLabel(d) }}</span>
-                </div>
-              </li>
-            </ul>
-          </aside>
-        </div>
+        </section>
       </div>
     </div>
   </section>
@@ -751,7 +688,7 @@ onBeforeUnmount(() => {
 
 .tk-kpis {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 
