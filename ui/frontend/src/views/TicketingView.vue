@@ -3,17 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { t } from '../i18n/index.js';
 import { getTicketingStatus, updateTicketingConfig } from '../api/ticketing.js';
 
-const STRATEGIES = {
-  conservative: { k: 1.15, dmax: 300, eps: 1.0 },
-  standard: { k: 1.5, dmax: 450, eps: 1.0 },
-  aggressive: { k: 1.8, dmax: 700, eps: 1.0 },
-};
-
 const status = ref(null);
 const loading = ref(true);
 const busy = ref(false);
 const errorMsg = ref('');
-const toastMsg = ref('');
 
 // Navigation & filters
 const selectedLineId = ref(null);
@@ -23,46 +16,16 @@ const onlyCongested = ref(false);
 const onlyParallel = ref(true);
 const tableQuery = ref('');
 
-// Collapsible scope drawer
-const showScope = ref(false);
-const scopeOd = ref([]);
-const scopeLines = ref([]);
-const scopeDirty = ref(false);
-const pickOrigin = ref('');
-const pickDest = ref('');
-const pickLine = ref('');
-
 let pollTimer = null;
-let toastTimer = null;
 let activeController = null;
 
 const available = computed(() => Boolean(status.value?.available));
-const currentMode = computed(() => String(status.value?.mode || 'OFFLINE').toUpperCase());
+const isActive = computed(() => String(status.value?.mode || '').toUpperCase() === 'ACTIVE');
 const stats = computed(() => status.value?.stats || {});
 const decisions = computed(() => status.value?.recent_decisions || []);
 const corridors = computed(() => status.value?.corridors || []);
 const stopVisits = computed(() => status.value?.stop_visits || []);
 const linesCatalog = computed(() => status.value?.lines_catalog || []);
-const groupsCatalog = computed(() => status.value?.station_groups_catalog || []);
-
-const activeStrategy = computed(() => {
-  const k = Number(status.value?.config?.max_cost_ratio ?? 1.5);
-  if (k <= 1.25) return 'conservative';
-  if (k >= 1.65) return 'aggressive';
-  return 'standard';
-});
-
-const lineNameById = computed(() => {
-  const m = new Map();
-  for (const item of linesCatalog.value) m.set(item.line_id, item.name);
-  return m;
-});
-
-const groupNameById = computed(() => {
-  const m = new Map();
-  for (const item of groupsCatalog.value) m.set(item.group_id, item.name);
-  return m;
-});
 
 // Per-line rollups for left sidebar
 const lineStatsMap = computed(() => {
@@ -92,7 +55,6 @@ const sortedLines = computed(() => {
   return filtered.sort((a, b) => (b.fullStops - a.fullStops) || (b.waiting - a.waiting) || a.name.localeCompare(b.name));
 });
 
-// Scoped metrics (for selected line or all lines)
 const scopedStops = computed(() =>
   selectedLineId.value == null
     ? stopVisits.value
@@ -148,35 +110,15 @@ const filteredDecisions = computed(() => {
   );
 });
 
-const scopeCount = computed(() => scopeOd.value.length + scopeLines.value.length);
-
 const headerSub = computed(() => {
   if (!available.value) return t('tkSubOffline');
   const lines = linesCatalog.value.length || status.value?.ledger?.controlled_lines || 0;
   const full = stopVisits.value.filter((s) => s.net_free === 0).length;
-  if (currentMode.value === 'SHADOW') {
-    return t('tkSubSim', { lines, congested: full, diverted: stats.value.shadow_would_divert ?? 0 });
+  if (isActive.value) {
+    return t('tkSubOn', { lines, congested: full, diverted: stats.value.active_diverted ?? 0 });
   }
-  return t('tkSubOnline', { lines, congested: full, diverted: stats.value.active_diverted ?? 0 });
+  return t('tkSubOff', { lines, congested: full });
 });
-
-function showToast(msg) {
-  toastMsg.value = msg;
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toastMsg.value = '';
-  }, 3000);
-}
-
-function syncScope(data) {
-  if (!data?.available || !data.config || scopeDirty.value) return;
-  if (Array.isArray(data.config.applied_od_allowlist)) {
-    scopeOd.value = data.config.applied_od_allowlist.map((p) => [Number(p[0]), Number(p[1])]);
-  }
-  if (Array.isArray(data.config.applied_line_allowlist)) {
-    scopeLines.value = data.config.applied_line_allowlist.map((id) => Number(id));
-  }
-}
 
 async function fetchStatus(manual = false) {
   if (activeController) activeController.abort();
@@ -185,7 +127,6 @@ async function fetchStatus(manual = false) {
     if (manual) loading.value = true;
     const data = await getTicketingStatus(true, manual, activeController.signal);
     status.value = data;
-    syncScope(data);
     errorMsg.value = '';
   } catch (err) {
     if (err?.name === 'AbortError') return;
@@ -195,64 +136,29 @@ async function fetchStatus(manual = false) {
   }
 }
 
-async function applySettings({ mode, strategy }) {
+async function toggleActive() {
   if (busy.value || !available.value) return;
   busy.value = true;
   errorMsg.value = '';
   try {
-    const targetMode = mode || (currentMode.value === 'OFFLINE' ? 'shadow' : currentMode.value.toLowerCase());
-    const preset = STRATEGIES[strategy || activeStrategy.value] || STRATEGIES.standard;
+    const nextMode = isActive.value ? 'off' : 'active';
     await updateTicketingConfig({
-      mode: targetMode,
-      max_cost_ratio: preset.k,
-      max_cost_delta: preset.dmax,
-      mode_margin: preset.eps,
+      mode: nextMode,
+      max_cost_ratio: 1.5,
+      max_cost_delta: 450,
+      mode_margin: 1.0,
       safety_margin: 0,
       pending_ttl_ms: 600000,
-      od_allowlist: scopeOd.value,
-      line_allowlist: scopeLines.value,
+      od_allowlist: [],
+      line_allowlist: [],
       reset_stats: false,
     });
-    scopeDirty.value = false;
-    showToast(t('tkAppliedToast'));
     await fetchStatus(true);
   } catch (err) {
-    errorMsg.value = err?.message || 'Failed to update settings';
+    errorMsg.value = err?.message || 'Failed to update setting';
   } finally {
     busy.value = false;
   }
-}
-
-function addOdPair() {
-  const o = Number(pickOrigin.value);
-  const d = Number(pickDest.value);
-  if (!o || !d || o === d || scopeOd.value.length >= 32) return;
-  if (scopeOd.value.some((p) => p[0] === o && p[1] === d)) return;
-  scopeOd.value = [...scopeOd.value, [o, d]];
-  scopeDirty.value = true;
-}
-
-function removeOdPair(idx) {
-  scopeOd.value = scopeOd.value.filter((_, i) => i !== idx);
-  scopeDirty.value = true;
-}
-
-function addLineAllow() {
-  const lid = Number(pickLine.value);
-  if (!lid || scopeLines.value.length >= 32 || scopeLines.value.includes(lid)) return;
-  scopeLines.value = [...scopeLines.value, lid];
-  scopeDirty.value = true;
-}
-
-function removeLineAllow(idx) {
-  scopeLines.value = scopeLines.value.filter((_, i) => i !== idx);
-  scopeDirty.value = true;
-}
-
-function clearScope() {
-  scopeOd.value = [];
-  scopeLines.value = [];
-  scopeDirty.value = true;
 }
 
 function formatSimTime(ms) {
@@ -292,14 +198,13 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (pollTimer) clearInterval(pollTimer);
-  if (toastTimer) clearTimeout(toastTimer);
   if (activeController) activeController.abort();
 });
 </script>
 
 <template>
   <section id="ticketing-page" class="tk-page">
-    <!-- Top bar: mirrors TimetableView rhythm -->
+    <!-- Minimal header: title + single ON/OFF switch + Refresh -->
     <div class="tk-head">
       <div class="tk-head-left">
         <h1>{{ t('tkTitle') }}</h1>
@@ -307,75 +212,19 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="tk-controls">
-        <!-- Mode segmented switch -->
-        <div v-if="available" class="seg-group" role="group" aria-label="Mode">
-          <button
-            type="button"
-            :class="{ active: currentMode === 'OFF' }"
-            :disabled="busy"
-            @click="applySettings({ mode: 'off' })"
-          >
-            {{ t('tkModeOff') }}
-          </button>
-          <button
-            type="button"
-            class="seg-sim"
-            :class="{ active: currentMode === 'SHADOW' }"
-            :disabled="busy"
-            @click="applySettings({ mode: 'shadow' })"
-          >
-            {{ t('tkModeShadow') }}
-          </button>
-          <button
-            type="button"
-            class="seg-on"
-            :class="{ active: currentMode === 'ACTIVE' }"
-            :disabled="busy || !status.hooks_installed"
-            @click="applySettings({ mode: 'active' })"
-          >
-            {{ t('tkModeActive') }}
-          </button>
-        </div>
-
-        <!-- Strategy tendency -->
-        <div v-if="available && currentMode !== 'OFF'" class="seg-group" role="group" :aria-label="t('tkStrategyLabel')">
-          <button
-            type="button"
-            :class="{ active: activeStrategy === 'conservative' }"
-            :disabled="busy"
-            :title="t('tkStrategyConservativeTip')"
-            @click="applySettings({ strategy: 'conservative' })"
-          >
-            {{ t('tkStrategyConservative') }}
-          </button>
-          <button
-            type="button"
-            :class="{ active: activeStrategy === 'standard' }"
-            :disabled="busy"
-            :title="t('tkStrategyStandardTip')"
-            @click="applySettings({ strategy: 'standard' })"
-          >
-            {{ t('tkStrategyStandard') }}
-          </button>
-          <button
-            type="button"
-            :class="{ active: activeStrategy === 'aggressive' }"
-            :disabled="busy"
-            :title="t('tkStrategyAggressiveTip')"
-            @click="applySettings({ strategy: 'aggressive' })"
-          >
-            {{ t('tkStrategyAggressive') }}
-          </button>
-        </div>
-
         <button
           v-if="available"
           type="button"
-          class="btn-lite"
-          :class="{ 'btn-scoped': scopeCount > 0 }"
-          @click="showScope = !showScope"
+          class="tk-switch"
+          :class="{ on: isActive }"
+          role="switch"
+          :aria-checked="isActive"
+          :disabled="busy || (!isActive && !status.hooks_installed)"
+          @click="toggleActive"
         >
-          {{ scopeCount > 0 ? t('tkScopeActive', { n: scopeCount }) : t('tkScopeBtn') }}
+          <span class="tk-switch-label">{{ t('tkToggleLabel') }}</span>
+          <span class="tk-switch-track"><span class="tk-switch-thumb" /></span>
+          <span class="tk-switch-state">{{ isActive ? t('tkStateOn') : t('tkStateOff') }}</span>
         </button>
 
         <button type="button" class="btn-lite" :disabled="busy" @click="fetchStatus(true)">
@@ -384,59 +233,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Compact toast / error -->
-    <div v-if="toastMsg" class="tk-toast">{{ toastMsg }}</div>
     <div v-if="errorMsg" class="tk-err">{{ errorMsg }}</div>
-
-    <!-- Optional collapsible scope panel -->
-    <div v-if="available && showScope" class="panel tk-scope-panel">
-      <div class="tk-scope-top">
-        <span class="muted">{{ t('tkScopeDesc') }}</span>
-        <div class="tk-scope-actions">
-          <button v-if="scopeCount > 0" type="button" class="btn-lite" @click="clearScope">{{ t('tkClearAll') }}</button>
-          <button type="button" class="btn-primary" :disabled="busy" @click="applySettings({})">{{ t('tkApplyScope') }}</button>
-        </div>
-      </div>
-      <div class="tk-scope-cols">
-        <div class="tk-scope-col">
-          <span class="tk-scope-label">{{ t('tkScopeOd') }} ({{ scopeOd.length }}/32)</span>
-          <div class="tk-scope-row">
-            <select v-model="pickOrigin">
-              <option value="">{{ t('tkPickOrigin') }}</option>
-              <option v-for="g in groupsCatalog" :key="g.group_id" :value="g.group_id">{{ g.name }}</option>
-            </select>
-            <span class="muted">→</span>
-            <select v-model="pickDest">
-              <option value="">{{ t('tkPickDest') }}</option>
-              <option v-for="g in groupsCatalog" :key="g.group_id" :value="g.group_id">{{ g.name }}</option>
-            </select>
-            <button type="button" class="btn-lite" @click="addOdPair">{{ t('tkAdd') }}</button>
-          </div>
-          <div v-if="scopeOd.length" class="tk-chips">
-            <span v-for="(pair, idx) in scopeOd" :key="`${pair[0]}-${pair[1]}`" class="tk-chip">
-              {{ groupNameById.get(pair[0]) || pair[0] }} → {{ groupNameById.get(pair[1]) || pair[1] }}
-              <button type="button" @click="removeOdPair(idx)">×</button>
-            </span>
-          </div>
-        </div>
-        <div class="tk-scope-col">
-          <span class="tk-scope-label">{{ t('tkScopeLine') }} ({{ scopeLines.length }}/32)</span>
-          <div class="tk-scope-row">
-            <select v-model="pickLine">
-              <option value="">{{ t('tkPickLine') }}</option>
-              <option v-for="ln in linesCatalog" :key="ln.line_id" :value="ln.line_id">{{ ln.name }}</option>
-            </select>
-            <button type="button" class="btn-lite" @click="addLineAllow">{{ t('tkAdd') }}</button>
-          </div>
-          <div v-if="scopeLines.length" class="tk-chips">
-            <span v-for="(lid, idx) in scopeLines" :key="lid" class="tk-chip">
-              {{ lineNameById.get(lid) || `L${lid}` }}
-              <button type="button" @click="removeLineAllow(idx)">×</button>
-            </span>
-          </div>
-        </div>
-      </div>
-    </div>
 
     <!-- Offline state -->
     <div v-if="!loading && !available" class="panel tk-offline">
@@ -485,7 +282,7 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
-      <!-- Right main area: KPIs + side-by-side corridors table & live diversion feed -->
+      <!-- Right main area -->
       <div class="tk-main">
         <!-- 3 player-oriented KPI cards -->
         <div class="tk-kpis">
@@ -503,10 +300,8 @@ onBeforeUnmount(() => {
           </article>
 
           <article class="kpi-card">
-            <span class="kpi-label">{{ currentMode === 'SHADOW' ? t('tkKpiDivSimLabel') : t('tkKpiDivLabel') }}</span>
-            <strong class="num-accent">
-              {{ currentMode === 'SHADOW' ? (stats.shadow_would_divert ?? 0) : (stats.active_diverted ?? 0) }}
-            </strong>
+            <span class="kpi-label">{{ t('tkKpiDivLabel') }}</span>
+            <strong class="num-accent">{{ stats.active_diverted ?? 0 }}</strong>
             <small>{{ t('tkKpiDivSub', { ovf: stats.source_overflows ?? 0 }) }}</small>
           </article>
         </div>
@@ -608,7 +403,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <!-- Right feed panel: Recent human-readable diversions -->
+          <!-- Right feed panel -->
           <aside class="panel tk-feed">
             <div class="tk-feed-head">
               <h2>{{ t('tkFeedTitle') }}</h2>
@@ -671,8 +466,67 @@ onBeforeUnmount(() => {
 .tk-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.tk-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.tk-switch.on {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tk-switch-track {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: #cbd5e1;
+  transition: background-color 0.18s ease;
+}
+
+.tk-switch.on .tk-switch-track {
+  background: var(--accent);
+}
+
+.tk-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 0.18s ease;
+}
+
+.tk-switch.on .tk-switch-thumb {
+  transform: translateX(15px);
+}
+
+.tk-switch-state {
+  min-width: 40px;
+  text-align: left;
+  font-size: 12px;
+}
+
+.btn-lite {
+  padding: 6px 13px;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
 .seg-group {
@@ -701,53 +555,6 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow-xs);
 }
 
-.seg-group button.seg-sim.active {
-  background: var(--warn-bg);
-  color: var(--warn-ink);
-  border-color: var(--warn-border);
-}
-
-.seg-group button.seg-on.active {
-  background: var(--accent);
-  color: #ffffff;
-  border-color: var(--accent);
-}
-
-.btn-lite {
-  padding: 6px 12px;
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.btn-scoped {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.btn-primary {
-  padding: 6px 14px;
-  font-size: 12.5px;
-  font-weight: 600;
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #ffffff;
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-}
-
-.tk-toast {
-  padding: 8px 14px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent);
-  font-size: 13px;
-}
-
 .tk-err {
   padding: 8px 14px;
   border-radius: var(--radius-sm);
@@ -757,92 +564,11 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 
-.tk-scope-panel {
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.tk-scope-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  font-size: 12.5px;
-}
-
-.tk-scope-actions {
-  display: flex;
-  gap: 8px;
-}
-
-.tk-scope-cols {
-  display: grid;
-  grid-template-columns: 1.3fr 1fr;
-  gap: 12px;
-}
-
-.tk-scope-col {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.tk-scope-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-}
-
-.tk-scope-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.tk-scope-row select {
-  flex: 1;
-  min-width: 120px;
-  padding: 6px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-surface);
-  font: inherit;
-  font-size: 12.5px;
-}
-
-.tk-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.tk-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  font-size: 12px;
-}
-
-.tk-chip button {
-  border: 0;
-  background: transparent;
-  padding: 0 2px;
-  color: var(--ink-muted);
-}
-
 .tk-offline {
   padding: 36px 24px;
   text-align: center;
 }
 
-/* Full-width 2-column body matching TimetableView */
 .tk-body {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
@@ -1240,8 +966,7 @@ onBeforeUnmount(() => {
     position: static;
     max-height: 260px;
   }
-  .tk-kpis,
-  .tk-scope-cols {
+  .tk-kpis {
     grid-template-columns: 1fr;
   }
 }
