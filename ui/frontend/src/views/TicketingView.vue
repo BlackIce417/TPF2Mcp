@@ -13,6 +13,7 @@ const selectedLineId = ref(null);
 const lineQuery = ref('');
 const activeTab = ref('stops');
 const onlyCongested = ref(false);
+const sortByWaiting = ref(false);
 const tableQuery = ref('');
 
 let pollTimer = null;
@@ -109,10 +110,20 @@ const filteredCorridors = computed(() => {
 
 const filteredStops = computed(() => {
   const q = tableQuery.value.trim().toLowerCase();
-  return scopedStops.value.filter((s) => {
+  const list = scopedStops.value.filter((s) => {
     if (onlyCongested.value && !(s.net_free === 0 || (s.waiting || 0) >= 50)) return false;
     if (!q) return true;
     return `${s.line_name} ${s.station} ${s.terminal || s.destination}`.toLowerCase().includes(q);
+  });
+  return [...list].sort((a, b) => {
+    if (sortByWaiting.value) {
+      return (Number(b.waiting || 0) - Number(a.waiting || 0))
+        || (a.line_id - b.line_id)
+        || (Number(a.stop_index ?? 0) - Number(b.stop_index ?? 0));
+    }
+    return (a.line_name.localeCompare(b.line_name))
+      || (a.line_id - b.line_id)
+      || (Number(a.stop_index ?? 0) - Number(b.stop_index ?? 0));
   });
 });
 
@@ -364,6 +375,10 @@ onBeforeUnmount(() => {
                 </button>
               </div>
               <div class="tk-filters">
+                <label v-if="activeTab === 'stops'" class="tk-chk">
+                  <input type="checkbox" v-model="sortByWaiting" />
+                  <span>{{ t('tkSortByWaiting') }}</span>
+                </label>
                 <label class="tk-chk">
                   <input type="checkbox" v-model="onlyCongested" />
                   <span>{{ t('tkFilterCongested') }}</span>
@@ -394,7 +409,7 @@ onBeforeUnmount(() => {
                     <td class="muted">{{ formatTerminal(s) }}</td>
                     <td class="col-num" :class="{ 'num-warn': (s.waiting || 0) >= 50 }">{{ s.waiting ?? 0 }}</td>
                     <td>
-                      <span class="seat-pill" :class="s.net_free === 0 ? 'seat-full' : s.net_free > 0 ? 'seat-ok' : 'seat-unk'">
+                      <span class="seat-num" :class="s.net_free === 0 ? 'seat-num-full' : s.net_free > 0 ? 'seat-num-ok' : 'seat-num-unk'">
                         {{ s.net_free == null ? (s.ambiguous ? t('tkAmbiguous') : t('tkSeatPending')) : s.net_free }}
                       </span>
                     </td>
@@ -424,7 +439,7 @@ onBeforeUnmount(() => {
                     <td>{{ c.origin_name }} → {{ c.dest_name }}</td>
                     <td class="col-num" :class="{ 'num-warn': (c.source_waiting || 0) >= 50 }">{{ c.source_waiting ?? 0 }}</td>
                     <td>
-                      <span class="seat-pill" :class="c.source_quota === 0 ? 'seat-full' : c.source_quota > 0 ? 'seat-ok' : 'seat-unk'">
+                      <span class="seat-num" :class="c.source_quota === 0 ? 'seat-num-full' : c.source_quota > 0 ? 'seat-num-ok' : 'seat-num-unk'">
                         {{ c.source_quota == null ? t('tkSeatPending') : c.source_quota }}
                       </span>
                     </td>
@@ -890,6 +905,25 @@ onBeforeUnmount(() => {
   background: var(--bg-subtle);
   color: var(--ink-muted);
   border-color: var(--border-subtle);
+}
+
+.seat-num {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.seat-num-ok {
+  color: var(--accent);
+}
+
+.seat-num-full {
+  color: #b91c1c;
+}
+
+.seat-num-unk {
+  color: var(--ink-muted);
+  font-weight: 500;
 }
 
 .col-eta {
