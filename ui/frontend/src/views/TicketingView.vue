@@ -314,6 +314,11 @@ onBeforeUnmount(() => {
             </span>
           </button>
         </div>
+        <div class="tk-line-legend">
+          <span class="tk-legend-item"><span class="tk-line-tag tag-full">{{ t('tkLegendFull') }}</span></span>
+          <span class="tk-legend-item"><span class="tk-line-tag tag-busy">{{ t('tkLegendBusy') }}</span></span>
+          <span class="tk-legend-item"><span class="tk-line-tag tag-clear">{{ t('tkLegendClear') }}</span></span>
+        </div>
       </aside>
 
       <!-- Right main area -->
@@ -707,6 +712,19 @@ onBeforeUnmount(() => {
 .tag-clear {
   background: var(--bg-surface);
   color: var(--ink-muted);
+}
+
+.tk-line-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.tk-legend-item .tag-clear {
+  border: 1px solid var(--border-hairline);
 }
 
 .tk-main {
