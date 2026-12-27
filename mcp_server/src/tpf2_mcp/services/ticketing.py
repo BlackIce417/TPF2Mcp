@@ -130,6 +130,7 @@ def _build_corridor_view(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build clean UI/MCP corridor & stop-visit summaries from a live ticket_shadow frame."""
     stop_visits_raw = frame.get("stop_visits") or []
+    waiting_by_line_stop: dict[tuple[int, int], int] = {}
     waiting_by_line_station: dict[tuple[int, str], int] = {}
     stop_visits: list[dict[str, Any]] = []
 
@@ -137,16 +138,19 @@ def _build_corridor_view(
         if not isinstance(sv, dict):
             continue
         lid = int(sv.get("line_id") or 0)
+        sidx = sv.get("stop_index")
         station = str(sv.get("station") or "")
         waiting = int(sv.get("waiting") or 0)
         net_free = sv.get("net_free")
+        if lid and isinstance(sidx, int):
+            waiting_by_line_stop[(lid, sidx)] = waiting
         if lid and station:
             key = (lid, station)
             waiting_by_line_station[key] = max(waiting_by_line_station.get(key, 0), waiting)
         stop_visits.append({
             "line_id": lid,
             "line_name": line_names.get(lid, f"L{lid}"),
-            "stop_index": sv.get("stop_index"),
+            "stop_index": sidx,
             "station": station,
             "destination": str(sv.get("destination") or ""),
             "vehicle_id": sv.get("vehicle_id"),
@@ -156,6 +160,13 @@ def _build_corridor_view(
             "candidates": list(sv.get("candidates") or []),
         })
     stop_visits.sort(key=lambda s: (-(s["waiting"] or 0), s["net_free"] is not None, s["line_id"]))
+
+    def _lookup_waiting(lid: int, segments: list[Any], station_name: str) -> int:
+        if segments and isinstance(segments[0], int):
+            exact = waiting_by_line_stop.get((lid, segments[0]))
+            if exact is not None:
+                return exact
+        return waiting_by_line_station.get((lid, station_name), 0)
 
     corridors: list[dict[str, Any]] = []
     for row in frame.get("results") or []:
@@ -171,19 +182,21 @@ def _build_corridor_view(
         src_quota = src_opt.get("quota") if src_opt else None
         src_vehicle_id = src_opt.get("vehicle_id") if src_opt else None
         src_segments = list(src_opt.get("segments") or []) if src_opt else []
-        src_waiting = waiting_by_line_station.get((lid, orig_name), 0)
+        src_waiting = _lookup_waiting(lid, src_segments, orig_name)
 
         alts: list[dict[str, Any]] = []
         for o in opts:
             if not isinstance(o, dict) or o.get("line_id") == lid:
                 continue
             alid = int(o.get("line_id") or 0)
+            asegs = list(o.get("segments") or [])
             alts.append({
                 "line_id": alid,
                 "line_name": line_names.get(alid, f"L{alid}"),
+                "waiting": _lookup_waiting(alid, asegs, orig_name),
                 "quota": o.get("quota"),
                 "vehicle_id": o.get("vehicle_id"),
-                "segments": list(o.get("segments") or []),
+                "segments": asegs,
                 "reason": o.get("reason"),
             })
         alts.sort(key=lambda a: (-(a["quota"] if isinstance(a["quota"], int) else -1), a["line_id"]))

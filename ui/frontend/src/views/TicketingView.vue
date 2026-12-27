@@ -11,9 +11,8 @@ const errorMsg = ref('');
 // Navigation & filters
 const selectedLineId = ref(null);
 const lineQuery = ref('');
-const activeTab = ref('corridors');
+const activeTab = ref('stops');
 const onlyCongested = ref(false);
-const onlyParallel = ref(true);
 const tableQuery = ref('');
 
 let pollTimer = null;
@@ -86,8 +85,8 @@ const divertableCongestedCount = computed(() =>
 const filteredCorridors = computed(() => {
   const q = tableQuery.value.trim().toLowerCase();
   return scopedCorridors.value.filter((c) => {
+    if (!c.has_parallel) return false;
     if (onlyCongested.value && !c.congested) return false;
-    if (onlyParallel.value && !c.has_parallel) return false;
     if (!q) return true;
     const alts = (c.parallel_alternatives || []).map((a) => a.line_name).join(' ');
     return `${c.line_name} ${c.origin_name} ${c.dest_name} ${alts}`.toLowerCase().includes(q);
@@ -312,11 +311,11 @@ onBeforeUnmount(() => {
           <section class="panel tk-table-panel">
             <div class="tk-table-head">
               <div class="seg-group">
-                <button type="button" :class="{ active: activeTab === 'corridors' }" @click="activeTab = 'corridors'">
-                  {{ t('tkTabCorridors', { n: filteredCorridors.length }) }}
-                </button>
                 <button type="button" :class="{ active: activeTab === 'stops' }" @click="activeTab = 'stops'">
                   {{ t('tkTabStops', { n: filteredStops.length }) }}
+                </button>
+                <button type="button" :class="{ active: activeTab === 'other' }" @click="activeTab = 'other'">
+                  {{ t('tkTabOtherLines', { n: filteredCorridors.length }) }}
                 </button>
               </div>
               <div class="tk-filters">
@@ -324,56 +323,12 @@ onBeforeUnmount(() => {
                   <input type="checkbox" v-model="onlyCongested" />
                   <span>{{ t('tkFilterCongested') }}</span>
                 </label>
-                <label v-if="activeTab === 'corridors'" class="tk-chk">
-                  <input type="checkbox" v-model="onlyParallel" />
-                  <span>{{ t('tkFilterParallel') }}</span>
-                </label>
                 <input type="search" class="tk-search" v-model="tableQuery" :placeholder="t('tkSearchTable')" />
               </div>
             </div>
 
             <div class="tk-table-scroll">
-              <table v-if="activeTab === 'corridors'" class="tk-table">
-                <thead>
-                  <tr>
-                    <th v-if="selectedLineId === null">{{ t('tkColLine') }}</th>
-                    <th>{{ t('tkColOd') }}</th>
-                    <th>{{ t('tkColWait') }}</th>
-                    <th>{{ t('tkColSrcSeats') }}</th>
-                    <th>{{ t('tkColParAlts') }}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-if="!filteredCorridors.length">
-                    <td :colspan="selectedLineId === null ? 5 : 4" class="tk-empty">{{ t('tkNoRows') }}</td>
-                  </tr>
-                  <tr v-for="c in filteredCorridors.slice(0, 120)" :key="`${c.line_id}-${c.origin_group_id}-${c.dest_group_id}`">
-                    <td v-if="selectedLineId === null" class="col-strong">{{ c.line_name }}</td>
-                    <td>{{ c.origin_name }} → {{ c.dest_name }}</td>
-                    <td class="col-num" :class="{ 'num-warn': (c.source_waiting || 0) >= 50 }">{{ c.source_waiting ?? 0 }}</td>
-                    <td>
-                      <span class="seat-pill" :class="c.source_quota === 0 ? 'seat-full' : c.source_quota > 0 ? 'seat-ok' : 'seat-unk'">
-                        {{ c.source_quota == null ? t('tkSeatPending') : c.source_quota === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: c.source_quota }) }}
-                      </span>
-                    </td>
-                    <td>
-                      <span v-if="!c.parallel_alternatives?.length" class="muted">{{ t('tkNoParallel') }}</span>
-                      <div v-else class="alt-wrap">
-                        <span
-                          v-for="a in c.parallel_alternatives"
-                          :key="a.line_id"
-                          class="seat-pill"
-                          :class="a.quota > 0 ? 'seat-ok' : a.quota === 0 ? 'seat-full' : 'seat-unk'"
-                        >
-                          {{ a.line_name }} · {{ a.quota == null ? t('tkSeatPending') : a.quota === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: a.quota }) }}
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-
-              <table v-else class="tk-table">
+              <table v-if="activeTab === 'stops'" class="tk-table">
                 <thead>
                   <tr>
                     <th v-if="selectedLineId === null">{{ t('tkColLine') }}</th>
@@ -396,6 +351,45 @@ onBeforeUnmount(() => {
                       <span class="seat-pill" :class="s.net_free === 0 ? 'seat-full' : s.net_free > 0 ? 'seat-ok' : 'seat-unk'">
                         {{ s.net_free == null ? (s.ambiguous ? t('tkAmbiguous') : t('tkSeatPending')) : s.net_free === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: s.net_free }) }}
                       </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <table v-else class="tk-table">
+                <thead>
+                  <tr>
+                    <th v-if="selectedLineId === null">{{ t('tkColLine') }}</th>
+                    <th>{{ t('tkColOd') }}</th>
+                    <th>{{ t('tkColWait') }}</th>
+                    <th>{{ t('tkColSrcSeats') }}</th>
+                    <th>{{ t('tkColOtherLines') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-if="!filteredCorridors.length">
+                    <td :colspan="selectedLineId === null ? 5 : 4" class="tk-empty">{{ t('tkNoOtherLines') }}</td>
+                  </tr>
+                  <tr v-for="c in filteredCorridors.slice(0, 120)" :key="`${c.line_id}-${c.origin_group_id}-${c.dest_group_id}`">
+                    <td v-if="selectedLineId === null" class="col-strong">{{ c.line_name }}</td>
+                    <td>{{ c.origin_name }} → {{ c.dest_name }}</td>
+                    <td class="col-num" :class="{ 'num-warn': (c.source_waiting || 0) >= 50 }">{{ c.source_waiting ?? 0 }}</td>
+                    <td>
+                      <span class="seat-pill" :class="c.source_quota === 0 ? 'seat-full' : c.source_quota > 0 ? 'seat-ok' : 'seat-unk'">
+                        {{ c.source_quota == null ? t('tkSeatPending') : c.source_quota === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: c.source_quota }) }}
+                      </span>
+                    </td>
+                    <td>
+                      <div class="alt-wrap">
+                        <span
+                          v-for="a in c.parallel_alternatives"
+                          :key="a.line_id"
+                          class="seat-pill"
+                          :class="a.quota > 0 ? 'seat-ok' : a.quota === 0 ? 'seat-full' : 'seat-unk'"
+                        >
+                          {{ a.line_name }} · {{ t('tkWaitUnit', { n: a.waiting ?? 0 }) }} · {{ a.quota == null ? t('tkSeatPending') : a.quota === 0 ? t('tkNoSeats') : t('tkSeatUnit', { n: a.quota }) }}
+                        </span>
+                      </div>
                     </td>
                   </tr>
                 </tbody>
