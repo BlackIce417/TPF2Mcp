@@ -123,11 +123,89 @@ def _extract_world_catalog(world: dict[str, Any] | None) -> tuple[dict[int, str]
     return line_names, station_names, rail_lines, groups_catalog
 
 
-def _direction_terminal(stop_names: list[str], stop_index: int) -> tuple[str, bool]:
+def _find_turnaround_indices(stop_names: list[str], line_name: str = "") -> list[int]:
+    """Identify the two turnaround stop indices on an out-and-back line (including asymmetric one-way stops)."""
+    n = len(stop_names)
+    if n < 2:
+        return []
+    if n == 2:
+        return [0, 1]
+    if len(set(stop_names)) == n:
+        return []  # Pure ring/loop line (all stops distinct)
+
+    # 1. Exact symmetric reversals: prev == next (e.g. C -> D -> C)
+    exact: list[int] = []
+    for i in range(n):
+        if stop_names[(i - 1) % n] == stop_names[(i + 1) % n] and stop_names[i] != stop_names[(i - 1) % n]:
+            exact.append(i)
+    if len(exact) == 2:
+        return sorted(exact)
+
+    # 2. Asymmetric reversals (one-way stop next to a terminal): find minimal repeated-station brackets
+    brackets: list[tuple[int, int]] = []
+    for i in range(n):
+        for span in range(2, n):
+            j = (i + span) % n
+            if stop_names[i] == stop_names[j]:
+                # Ensure no repeated station strictly inside (i, j)
+                inside = [stop_names[(i + k) % n] for k in range(1, span)]
+                if len(set(inside)) == len(inside) and stop_names[i] not in inside:
+                    brackets.append((i, span))
+                break
+
+    # Keep only minimal (non-containing) brackets
+    turnarounds: list[int] = []
+    for i, span in brackets:
+        inside_indices = [(i + k) % n for k in range(1, span)]
+        # Skip if another smaller bracket is strictly contained inside
+        contained = False
+        for oi, ospan in brackets:
+            if ospan < span:
+                o_set = {(oi + k) % n for k in range(ospan + 1)}
+                my_set = {(i + k) % n for k in range(span + 1)}
+                if o_set.issubset(my_set):
+                    contained = True
+                    break
+        if contained:
+            continue
+        # Pick the turnaround inside this bracket:
+        # Prefer exact symmetric center, else station mentioned in line_name, else midpoint.
+        chosen = None
+        if span == 2:
+            chosen = inside_indices[0]
+        elif line_name:
+            for idx in inside_indices:
+                if stop_names[idx] and stop_names[idx] in line_name:
+                    chosen = idx
+                    break
+        if chosen is None:
+            chosen = inside_indices[len(inside_indices) // 2]
+        if chosen not in turnarounds:
+            turnarounds.append(chosen)
+
+    if len(turnarounds) == 2:
+        return sorted(turnarounds)
+    return sorted(exact) if len(exact) == 2 else []
+
+
+def _direction_terminal(stop_names: list[str], stop_index: int, line_name: str = "") -> tuple[str, bool]:
     """Infer turnaround terminal station (or loop next stop) for a directed stop_index."""
     n = len(stop_names)
     if n < 2 or not (0 <= stop_index < n):
         return "", False
+    if n == 2:
+        return stop_names[1 - stop_index], False
+    if len(set(stop_names)) == n:
+        return stop_names[(stop_index + 1) % n], True
+
+    turns = _find_turnaround_indices(stop_names, line_name)
+    if len(turns) == 2:
+        t0, t1 = turns[0], turns[1]
+        # Stops in [t0, t1) head toward t1; stops in [t1, t0) (cyclic) head toward t0.
+        if t0 <= stop_index < t1:
+            return stop_names[t1], False
+        return stop_names[t0], False
+
     seen = {stop_names[stop_index]}
     last = stop_names[stop_index]
     for step in range(1, n):
@@ -136,8 +214,6 @@ def _direction_terminal(stop_names: list[str], stop_index: int) -> tuple[str, bo
             return last, False
         seen.add(cand)
         last = cand
-    if n == 2:
-        return last, False
     return stop_names[(stop_index + 1) % n], True
 
 
@@ -275,7 +351,8 @@ def _build_corridor_view(
             waiting_by_line_station[key] = max(waiting_by_line_station.get(key, 0), waiting)
 
         snames = l_stops.get(lid) or []
-        terminal, is_loop = _direction_terminal(snames, sidx) if isinstance(sidx, int) else ("", False)
+        lname = line_names.get(lid, f"L{lid}")
+        terminal, is_loop = _direction_terminal(snames, sidx, lname) if isinstance(sidx, int) else ("", False)
         if not terminal:
             terminal = next_station
 

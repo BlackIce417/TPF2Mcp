@@ -192,14 +192,31 @@ const lineSpine = computed(() => {
   const upByStation = new Map();
   for (const s of upLeg) upByStation.set(s.station, s);
 
-  // Build ordered unique station spine from topTerminal down to botTerminal
+  // Build ordered unique station spine from topTerminal down to botTerminal,
+  // preserving exact geographic order even when intermediate stations are one-way stops.
   const spineNames = downLeg.map((s) => s.station);
   if (!spineNames.includes(botTerminal)) spineNames.push(botTerminal);
-  // Insert any asymmetric return-only stations in reverse return order
-  for (const s of [...upLeg].reverse()) {
-    if (!spineNames.includes(s.station)) {
-      spineNames.splice(spineNames.length - 1, 0, s.station);
+
+  const revUpNames = [topTerminal, ...upLeg.slice(1).reverse().map((s) => s.station), botTerminal];
+  let anchorPos = 0;
+  for (let i = 0; i < revUpNames.length; i += 1) {
+    const name = revUpNames[i];
+    const existing = spineNames.indexOf(name);
+    if (existing !== -1) {
+      anchorPos = existing;
+      continue;
     }
+    // Insert right before the next shared station ahead (or after last anchor)
+    let insertAt = anchorPos + 1;
+    for (let j = i + 1; j < revUpNames.length; j += 1) {
+      const nextShared = spineNames.indexOf(revUpNames[j]);
+      if (nextShared !== -1) {
+        insertAt = nextShared;
+        break;
+      }
+    }
+    spineNames.splice(insertAt, 0, name);
+    anchorPos = insertAt;
   }
 
   const rows = spineNames
@@ -507,7 +524,9 @@ onBeforeUnmount(() => {
                         <span class="eta-pill" :class="formatEta(row.downStop).cls">{{ formatEta(row.downStop).text }}</span>
                       </template>
                       <template v-else>
-                        <span class="spine-term-tag" style="grid-column: 1 / -1; text-align: right;">{{ idx === lineSpine.rows.length - 1 ? t('tkDirTerminal') : '—' }}</span>
+                        <span class="spine-term-tag" style="grid-column: 1 / -1; text-align: right;">
+                          {{ idx === lineSpine.rows.length - 1 ? t('tkDirTerminal') : t('tkDirSkip') }}
+                        </span>
                       </template>
                     </div>
 
@@ -515,12 +534,12 @@ onBeforeUnmount(() => {
                     <div class="spine-center">
                       <span class="track-line track-down" :class="{ 'is-first': idx === 0, 'is-last': idx === lineSpine.rows.length - 1 }">
                         <span v-if="idx === lineSpine.rows.length - 1" class="track-arrow arrow-down" />
-                        <span v-else class="track-dot" :class="row.downStop ? 'dot-down' : 'dot-skip'" />
+                        <span v-else-if="row.downStop" class="track-dot dot-down" />
                       </span>
                       <strong class="spine-name">{{ row.station }}</strong>
                       <span class="track-line track-up" :class="{ 'is-first': idx === 0, 'is-last': idx === lineSpine.rows.length - 1 }">
                         <span v-if="idx === 0" class="track-arrow arrow-up" />
-                        <span v-else class="track-dot" :class="row.upStop ? 'dot-up' : 'dot-skip'" />
+                        <span v-else-if="row.upStop" class="track-dot dot-up" />
                       </span>
                     </div>
 
@@ -534,7 +553,9 @@ onBeforeUnmount(() => {
                         <span class="col-num" :class="{ 'num-warn': (row.upStop.waiting || 0) >= 50 }">{{ row.upStop.waiting ?? 0 }}</span>
                       </template>
                       <template v-else>
-                        <span class="spine-term-tag" style="grid-column: 1 / -1; text-align: left;">{{ idx === 0 ? t('tkDirTerminal') : '—' }}</span>
+                        <span class="spine-term-tag" style="grid-column: 1 / -1; text-align: left;">
+                          {{ idx === 0 ? t('tkDirTerminal') : t('tkDirSkip') }}
+                        </span>
                       </template>
                     </div>
                   </div>
@@ -1175,10 +1196,12 @@ onBeforeUnmount(() => {
 
 .left-cols > * {
   text-align: right;
+  justify-self: end;
 }
 
 .right-cols > * {
   text-align: left;
+  justify-self: start;
 }
 
 .spine-col-h {
