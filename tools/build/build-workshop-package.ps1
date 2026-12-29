@@ -101,7 +101,7 @@ Copy-Item -LiteralPath $previewSource -Destination $destination
 Copy-Item -LiteralPath $modBrowserImageSource -Destination $destination
 Copy-Item -LiteralPath (Join-Path $modSource 'res') -Destination $destination -Recurse
 Copy-Item -LiteralPath (Join-Path $repository 'skills') -Destination $destination -Recurse
-foreach ($fileName in @('README.md', 'start-mcp.ps1')) {
+foreach ($fileName in @('README.md', 'README.en.md', 'CHANGELOG.md', 'start-mcp.ps1')) {
     Copy-Item -LiteralPath (Join-Path $repository $fileName) -Destination $destination
 }
 # Only maintained text documentation; exclude local reports, images and source
@@ -187,7 +187,7 @@ foreach ($fileName in @('web/serve-rail-map.py', 'web/start-web.ps1', 'visualiza
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $targetTool) | Out-Null
     Copy-Item -LiteralPath (Join-Path $repository "tools\$fileName") -Destination $targetTool
 }
-foreach ($fileName in @('diagnostics/control-system.py', 'diagnostics/control-system-acceptance.py', 'diagnostics/configure-capacity-routing.py', 'diagnostics/configure-speed-zone.py', 'diagnostics/configure-station-assignment.py')) {
+foreach ($fileName in @('diagnostics/control-system.py', 'diagnostics/control-system-acceptance.py', 'diagnostics/configure-capacity-routing.py', 'diagnostics/configure-speed-zone.py', 'diagnostics/configure-station-assignment.py', 'diagnostics/ticket-shadow.py', 'diagnostics/ticket-control.py')) {
     $targetTool = Join-Path $toolDestination $fileName
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $targetTool) | Out-Null
     Copy-Item -LiteralPath (Join-Path $repository "tools\$fileName") -Destination $targetTool

@@ -4,7 +4,7 @@
 
 ---
 
-## [Unreleased] - 2026-12-30
+## [v0.6.0] - 2026-12-30
 
 ### 新增：原生客票与动态余座分流系统（Passenger Ticketing System）
 
