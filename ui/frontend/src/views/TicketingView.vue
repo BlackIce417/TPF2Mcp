@@ -126,6 +126,98 @@ const filteredStops = computed(() => {
   });
 });
 
+const useSpineView = computed(() => (
+  activeTab.value === 'stops'
+  && selectedLineId.value !== null
+  && !sortByWaiting.value
+));
+
+// Build unified bidirectional (or loop) railway corridor spine for a single selected line.
+const lineSpine = computed(() => {
+  if (!useSpineView.value) return null;
+  const raw = [...scopedStops.value].sort((a, b) => Number(a.stop_index ?? 0) - Number(b.stop_index ?? 0));
+  if (!raw.length) return null;
+
+  const q = tableQuery.value.trim().toLowerCase();
+  const matchRow = (station, downStop, upStop) => {
+    if (q && !station.toLowerCase().includes(q)) return false;
+    if (onlyCongested.value) {
+      const dw = Number(downStop?.waiting || 0);
+      const uw = Number(upStop?.waiting || 0);
+      if (dw < 50 && uw < 50) return false;
+    }
+    return true;
+  };
+
+  // Ring / loop line: single-direction vertical cycle
+  if (raw.every((s) => s.is_loop)) {
+    const rows = raw
+      .map((s) => ({ station: s.station, downStop: s, upStop: null }))
+      .filter((r) => matchRow(r.station, r.downStop, null));
+    return { isLoop: true, downTerminal: raw[0]?.station || '', upTerminal: '', rows };
+  }
+
+  // Standard bidirectional out-and-back line: locate the two turnaround terminals
+  const terminals = [];
+  for (const s of raw) {
+    if (s.terminal && !terminals.includes(s.terminal)) terminals.push(s.terminal);
+  }
+  if (terminals.length !== 2) {
+    return null; // Fallback cleanly to flat table for unusual multi-branch loops
+  }
+
+  const n = raw.length;
+  const idxA = raw.findIndex((s) => s.station === terminals[0]);
+  const idxB = raw.findIndex((s) => s.station === terminals[1]);
+  if (idxA < 0 || idxB < 0 || idxA === idxB) return null;
+
+  // Prefer the terminal closer to stop_index 0 as top (origin)
+  const [topIdx, botIdx] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+  const topTerminal = raw[topIdx].station;
+  const botTerminal = raw[botIdx].station;
+
+  // Downward leg: topIdx -> ... -> right before botIdx (heading toward botTerminal)
+  const downLeg = [];
+  for (let i = topIdx; i !== botIdx; i = (i + 1) % n) {
+    downLeg.push(raw[i]);
+  }
+  // Upward leg: botIdx -> ... -> right before topIdx (heading toward topTerminal)
+  const upLeg = [];
+  for (let i = botIdx; i !== topIdx; i = (i + 1) % n) {
+    upLeg.push(raw[i]);
+  }
+
+  const downByStation = new Map();
+  for (const s of downLeg) downByStation.set(s.station, s);
+  const upByStation = new Map();
+  for (const s of upLeg) upByStation.set(s.station, s);
+
+  // Build ordered unique station spine from topTerminal down to botTerminal
+  const spineNames = downLeg.map((s) => s.station);
+  if (!spineNames.includes(botTerminal)) spineNames.push(botTerminal);
+  // Insert any asymmetric return-only stations in reverse return order
+  for (const s of [...upLeg].reverse()) {
+    if (!spineNames.includes(s.station)) {
+      spineNames.splice(spineNames.length - 1, 0, s.station);
+    }
+  }
+
+  const rows = spineNames
+    .map((station) => ({
+      station,
+      downStop: downByStation.get(station) || null,
+      upStop: upByStation.get(station) || null,
+    }))
+    .filter((r) => matchRow(r.station, r.downStop, r.upStop));
+
+  return {
+    isLoop: false,
+    downTerminal: botTerminal,
+    upTerminal: topTerminal,
+    rows,
+  };
+});
+
 const headerSub = computed(() => {
   if (!available.value) return t('tkSubOffline');
   const lines = linesCatalog.value.length || status.value?.ledger?.controlled_lines || 0;
@@ -333,7 +425,7 @@ onBeforeUnmount(() => {
             <div class="tk-table-head">
               <div class="seg-group">
                 <button type="button" :class="{ active: activeTab === 'stops' }" @click="activeTab = 'stops'">
-                  {{ t('tkTabStops', { n: filteredStops.length }) }}
+                  {{ t('tkTabStops', { n: (useSpineView && lineSpine) ? lineSpine.rows.length : filteredStops.length }) }}
                 </button>
                 <button type="button" :class="{ active: activeTab === 'other' }" @click="activeTab = 'other'">
                   {{ t('tkTabOtherLines', { n: filteredCorridors.length }) }}
@@ -353,7 +445,103 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="tk-table-scroll">
-              <table v-if="activeTab === 'stops'" class="tk-table">
+              <!-- Bidirectional / Loop Corridor Spine View (single line default) -->
+              <div v-if="useSpineView && lineSpine" class="spine-wrap">
+                <template v-if="lineSpine.isLoop">
+                  <div class="spine-head spine-loop-grid">
+                    <span class="spine-dir spine-dir-down">↓ {{ t('tkDirLoop') }}</span>
+                    <span class="spine-col-h">{{ t('tkColWaitShort') }}</span>
+                    <span class="spine-col-h">{{ t('tkColSeatsShort') }}</span>
+                    <span class="spine-col-h">{{ t('tkColEtaShort') }}</span>
+                  </div>
+                  <p v-if="!lineSpine.rows.length" class="tk-empty">{{ t('tkNoRows') }}</p>
+                  <div v-for="(row, idx) in lineSpine.rows" :key="row.station" class="spine-row spine-loop-grid">
+                    <div class="spine-station-cell loop-cell">
+                      <span class="track-line track-down" :class="{ 'is-first': idx === 0, 'is-last': idx === lineSpine.rows.length - 1 }">
+                        <span class="track-dot dot-down" />
+                      </span>
+                      <strong class="spine-name">{{ row.station }}</strong>
+                    </div>
+                    <span class="col-num" :class="{ 'num-warn': (row.downStop?.waiting || 0) >= 50 }">{{ row.downStop?.waiting ?? 0 }}</span>
+                    <span class="seat-num" :class="row.downStop?.net_free === 0 ? 'seat-num-full' : row.downStop?.net_free > 0 ? 'seat-num-ok' : 'seat-num-unk'">
+                      {{ row.downStop?.net_free == null ? (row.downStop?.ambiguous ? t('tkAmbiguous') : t('tkSeatPending')) : row.downStop.net_free }}
+                    </span>
+                    <span class="eta-pill" :class="formatEta(row.downStop).cls">{{ formatEta(row.downStop).text }}</span>
+                  </div>
+                </template>
+
+                <template v-else>
+                  <div class="spine-head spine-bi-grid">
+                    <div class="spine-side-head side-left">
+                      <span class="spine-dir spine-dir-down">↓ {{ t('tkDirTo', { name: lineSpine.downTerminal }) }}</span>
+                      <div class="spine-subcols left-cols">
+                        <span>{{ t('tkColWaitShort') }}</span>
+                        <span>{{ t('tkColSeatsShort') }}</span>
+                        <span>{{ t('tkColEtaShort') }}</span>
+                      </div>
+                    </div>
+                    <div class="spine-center-head">{{ t('tkColStation') }}</div>
+                    <div class="spine-side-head side-right">
+                      <span class="spine-dir spine-dir-up">↑ {{ t('tkDirTo', { name: lineSpine.upTerminal }) }}</span>
+                      <div class="spine-subcols right-cols">
+                        <span>{{ t('tkColEtaShort') }}</span>
+                        <span>{{ t('tkColSeatsShort') }}</span>
+                        <span>{{ t('tkColWaitShort') }}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <p v-if="!lineSpine.rows.length" class="tk-empty">{{ t('tkNoRows') }}</p>
+                  <div
+                    v-for="(row, idx) in lineSpine.rows"
+                    :key="row.station"
+                    class="spine-row spine-bi-grid"
+                  >
+                    <!-- Left: Downward leg -->
+                    <div class="spine-side left-cols">
+                      <template v-if="row.downStop">
+                        <span class="col-num" :class="{ 'num-warn': (row.downStop.waiting || 0) >= 50 }">{{ row.downStop.waiting ?? 0 }}</span>
+                        <span class="seat-num" :class="row.downStop.net_free === 0 ? 'seat-num-full' : row.downStop.net_free > 0 ? 'seat-num-ok' : 'seat-num-unk'">
+                          {{ row.downStop.net_free == null ? (row.downStop.ambiguous ? t('tkAmbiguous') : t('tkSeatPending')) : row.downStop.net_free }}
+                        </span>
+                        <span class="eta-pill" :class="formatEta(row.downStop).cls">{{ formatEta(row.downStop).text }}</span>
+                      </template>
+                      <template v-else>
+                        <span class="spine-term-tag" style="grid-column: 1 / -1; text-align: right;">{{ idx === lineSpine.rows.length - 1 ? t('tkDirTerminal') : '—' }}</span>
+                      </template>
+                    </div>
+
+                    <!-- Center: Dual vertical track spine + station name -->
+                    <div class="spine-center">
+                      <span class="track-line track-down" :class="{ 'is-first': idx === 0, 'is-last': idx === lineSpine.rows.length - 1 }">
+                        <span v-if="idx === lineSpine.rows.length - 1" class="track-arrow arrow-down" />
+                        <span v-else class="track-dot" :class="row.downStop ? 'dot-down' : 'dot-skip'" />
+                      </span>
+                      <strong class="spine-name">{{ row.station }}</strong>
+                      <span class="track-line track-up" :class="{ 'is-first': idx === 0, 'is-last': idx === lineSpine.rows.length - 1 }">
+                        <span v-if="idx === 0" class="track-arrow arrow-up" />
+                        <span v-else class="track-dot" :class="row.upStop ? 'dot-up' : 'dot-skip'" />
+                      </span>
+                    </div>
+
+                    <!-- Right: Upward leg -->
+                    <div class="spine-side right-cols">
+                      <template v-if="row.upStop">
+                        <span class="eta-pill" :class="formatEta(row.upStop).cls">{{ formatEta(row.upStop).text }}</span>
+                        <span class="seat-num" :class="row.upStop.net_free === 0 ? 'seat-num-full' : row.upStop.net_free > 0 ? 'seat-num-ok' : 'seat-num-unk'">
+                          {{ row.upStop.net_free == null ? (row.upStop.ambiguous ? t('tkAmbiguous') : t('tkSeatPending')) : row.upStop.net_free }}
+                        </span>
+                        <span class="col-num" :class="{ 'num-warn': (row.upStop.waiting || 0) >= 50 }">{{ row.upStop.waiting ?? 0 }}</span>
+                      </template>
+                      <template v-else>
+                        <span class="spine-term-tag" style="grid-column: 1 / -1; text-align: left;">{{ idx === 0 ? t('tkDirTerminal') : '—' }}</span>
+                      </template>
+                    </div>
+                  </div>
+                </template>
+              </div>
+
+              <table v-else-if="activeTab === 'stops'" class="tk-table">
                 <thead>
                   <tr>
                     <th v-if="selectedLineId === null">{{ t('tkColLine') }}</th>
@@ -902,6 +1090,222 @@ onBeforeUnmount(() => {
 }
 
 .eta-unk {
+  color: var(--ink-muted);
+}
+
+/* Bidirectional railway corridor spine view */
+.spine-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.spine-bi-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(200px, 240px) minmax(220px, 1fr);
+  align-items: stretch;
+}
+
+.spine-loop-grid {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) 100px 100px 130px;
+  align-items: center;
+  padding: 0 12px;
+}
+
+.spine-head {
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 10px 0 8px;
+}
+
+.spine-side-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 16px;
+}
+
+.side-left {
+  align-items: flex-end;
+}
+
+.side-right {
+  align-items: flex-start;
+}
+
+.spine-dir {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+.spine-dir-down {
+  color: var(--accent);
+}
+
+.spine-dir-up {
+  color: #2563eb;
+}
+
+.spine-center-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding-bottom: 1px;
+}
+
+.spine-subcols {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(64px, 1fr));
+  width: 100%;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.spine-side {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(64px, 1fr));
+  align-items: center;
+  padding: 12px 16px;
+}
+
+.left-cols > * {
+  text-align: right;
+}
+
+.right-cols > * {
+  text-align: left;
+}
+
+.spine-col-h {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.spine-row {
+  border-bottom: 1px solid var(--border-hairline);
+  transition: background-color 0.12s ease;
+}
+
+.spine-row:hover {
+  background: var(--bg-canvas);
+}
+
+.spine-center {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 28px;
+  align-items: center;
+  padding: 0 6px;
+}
+
+.spine-station-cell {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+}
+
+.spine-name {
+  text-align: center;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  padding: 12px 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.loop-cell .spine-name {
+  text-align: left;
+  padding: 12px 0;
+}
+
+.track-line {
+  position: relative;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+}
+
+.track-line::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2.5px;
+  transform: translateX(-50%);
+}
+
+.track-line.is-first::before {
+  top: 50%;
+}
+
+.track-line.is-last::before {
+  bottom: 50%;
+}
+
+.track-down::before {
+  background: var(--accent);
+}
+
+.track-up::before {
+  background: #2563eb;
+}
+
+.track-dot {
+  position: relative;
+  z-index: 1;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2.5px solid var(--accent);
+}
+
+.dot-down {
+  border-color: var(--accent);
+}
+
+.dot-up {
+  border-color: #2563eb;
+}
+
+.dot-skip {
+  border-color: var(--border-subtle);
+  width: 8px;
+  height: 8px;
+}
+
+.track-arrow {
+  position: relative;
+  z-index: 1;
+  width: 0;
+  height: 0;
+  border-left: 5.5px solid transparent;
+  border-right: 5.5px solid transparent;
+}
+
+.arrow-down {
+  border-top: 9px solid var(--accent);
+  margin-top: 2px;
+}
+
+.arrow-up {
+  border-bottom: 9px solid #2563eb;
+  margin-bottom: 2px;
+}
+
+.spine-term-tag {
+  font-size: 12px;
   color: var(--ink-muted);
 }
 
