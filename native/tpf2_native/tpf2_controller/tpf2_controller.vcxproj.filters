@@ -61,8 +61,14 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="telemetry\engine_barrier.cpp"><Filter>telemetry</Filter></ClCompile>
+    <ClInclude Include="telemetry\engine_barrier.h"><Filter>telemetry</Filter></ClInclude>
     <ClCompile Include="telemetry\native_telemetry.cpp"><Filter>telemetry</Filter></ClCompile>
     <ClInclude Include="telemetry\native_telemetry.h"><Filter>telemetry</Filter></ClInclude>
+    <ClCompile Include="ticketing\bplus_ledger.cpp"><Filter>ticketing</Filter></ClCompile>
+    <ClInclude Include="ticketing\bplus_ledger.h"><Filter>ticketing</Filter></ClInclude>
+    <ClCompile Include="ticketing\ticketing_hooks.cpp"><Filter>ticketing</Filter></ClCompile>
+    <ClInclude Include="ticketing\ticketing_hooks.h"><Filter>ticketing</Filter></ClInclude>
   </ItemGroup>
   <ItemGroup>
     <MASM Include="hooks\speed_hook.asm">
@@ -76,5 +82,6 @@
     <Filter Include="ipc"><UniqueIdentifier>{238dca20-f284-560f-b6e9-53c12ffc5a64}</UniqueIdentifier></Filter>
     <Filter Include="shared"><UniqueIdentifier>{5c057d61-b50a-5d97-b294-9fc9a712c6f5}</UniqueIdentifier></Filter>
     <Filter Include="telemetry"><UniqueIdentifier>{6f14d834-8ed9-5340-89d9-a65947229d36}</UniqueIdentifier></Filter>
+    <Filter Include="ticketing"><UniqueIdentifier>{9d2a1c40-7b8e-4f19-a6d1-3e84b0c72951}</UniqueIdentifier></Filter>
   </ItemGroup>
 </Project>

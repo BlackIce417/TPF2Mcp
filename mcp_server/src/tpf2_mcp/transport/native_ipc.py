@@ -70,8 +70,12 @@ CMD_MOVE_TRAIN_DISTANCE = 0x0501
 CMD_MOVE_TRAIN_ROUTE = 0x0502
 CMD_RELEASE_TRAIN_MOVEMENT = 0x0503
 CMD_GET_TRAIN_MOVEMENT = 0x0504
+CMD_SET_TICKETING_CONFIG = 0x0601
+CMD_GET_TICKETING_STATUS = 0x0602
 MOVEMENT_ROUTE_CAPACITY = 512
 MOVEMENT_REQUIRE_RESUMABLE_ROUTE = 1
+TICKETING_ALLOWLIST_CAPACITY = 32
+TICKETING_MODES = {"off": 0, "shadow": 1, "active": 2}
 
 COMMAND_OK = 0
 WAIT_OBJECT_0 = 0
@@ -126,6 +130,63 @@ def pack_train_movement_route(movement_id: int, vehicle_id: int, *, speed_kmh: f
             _movement_integer("direction", edge["direction"], 0, 1)))
     payload.extend(bytes(12 * (MOVEMENT_ROUTE_CAPACITY - len(edges))))
     return bytes(payload)
+
+
+def pack_ticketing_config(
+    mode: str | int,
+    *,
+    max_cost_ratio: float = 1.10,
+    max_cost_delta: float = 300.0,
+    mode_margin: float = 1.0,
+    safety_margin: int = 0,
+    pending_ttl_ms: int = 600000,
+    od_allowlist: list[tuple[int, int]] | None = None,
+    line_allowlist: list[int] | None = None,
+    reset_stats: bool = False,
+) -> bytes:
+    if isinstance(mode, str):
+        key = mode.strip().lower()
+        if key not in TICKETING_MODES:
+            raise ValueError(f"mode must be one of {sorted(TICKETING_MODES)}")
+        mode_int = TICKETING_MODES[key]
+    elif isinstance(mode, int) and not isinstance(mode, bool) and mode in (0, 1, 2):
+        mode_int = mode
+    else:
+        raise ValueError("mode must be off/shadow/active or 0/1/2")
+    k = _movement_number("max_cost_ratio", max_cost_ratio, 1.0, 10.0)
+    dmax = _movement_number("max_cost_delta", max_cost_delta, 0.0, 1e9)
+    eps = _movement_number("mode_margin", mode_margin, 1e-6, 1e9)
+    safety = _movement_integer("safety_margin", safety_margin, 0, 10000)
+    ttl = _movement_integer("pending_ttl_ms", pending_ttl_ms, 1, 36000000)
+    ods = list(od_allowlist or [])
+    lines = list(line_allowlist or [])
+    if len(ods) > TICKETING_ALLOWLIST_CAPACITY:
+        raise ValueError(f"od_allowlist exceeds capacity {TICKETING_ALLOWLIST_CAPACITY}")
+    if len(lines) > TICKETING_ALLOWLIST_CAPACITY:
+        raise ValueError(f"line_allowlist exceeds capacity {TICKETING_ALLOWLIST_CAPACITY}")
+    buf = bytearray(struct.pack(
+        "<IIfffiqII",
+        mode_int,
+        1 if reset_stats else 0,
+        k,
+        dmax,
+        eps,
+        safety,
+        ttl,
+        len(ods),
+        len(lines),
+    ))
+    for origin_g, dest_g in ods:
+        buf.extend(struct.pack(
+            "<II",
+            _movement_integer("origin_group", origin_g, 1, 0x3fffffff),
+            _movement_integer("dest_group", dest_g, 1, 0x3fffffff),
+        ))
+    buf.extend(bytes(8 * (TICKETING_ALLOWLIST_CAPACITY - len(ods))))
+    for lid in lines:
+        buf.extend(struct.pack("<I", _movement_integer("line_id", lid, 1, 0x3fffffff)))
+    buf.extend(bytes(4 * (TICKETING_ALLOWLIST_CAPACITY - len(lines))))
+    return bytes(buf)
 
 
 def _kernel32():

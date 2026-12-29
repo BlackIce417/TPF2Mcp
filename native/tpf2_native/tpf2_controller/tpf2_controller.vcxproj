@@ -162,6 +162,9 @@
     <ClInclude Include="control\tpf2.h" />
     <ClInclude Include="control\train_motion.h" />
     <ClInclude Include="telemetry\native_telemetry.h" />
+    <ClInclude Include="telemetry\engine_barrier.h" />
+    <ClInclude Include="ticketing\bplus_ledger.h" />
+    <ClInclude Include="ticketing\ticketing_hooks.h" />
     <ClInclude Include="control\train_motion_math.h" />
     <ClInclude Include="ipc\loader_session.h" />
   </ItemGroup>
@@ -177,6 +180,9 @@
     <ClCompile Include="control\tpf2.cpp" />
     <ClCompile Include="control\train_motion.cpp" />
     <ClCompile Include="telemetry\native_telemetry.cpp" />
+    <ClCompile Include="telemetry\engine_barrier.cpp" />
+    <ClCompile Include="ticketing\bplus_ledger.cpp" />
+    <ClCompile Include="ticketing\ticketing_hooks.cpp" />
   </ItemGroup>
   <ItemGroup>
     <MASM Include="hooks\speed_hook.asm" />
@@ -185,6 +191,11 @@
     <OutDir>$(MSBuildThisFileDirectory)..\..\..\.tmp-build\native\bin\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(MSBuildThisFileDirectory)..\..\..\.tmp-build\native\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
   </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(TicketShadow)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>TPF2_TICKET_SHADOW;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
     <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.targets" />

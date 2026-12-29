@@ -73,10 +73,24 @@ extern "C" int tpf2_loader_native_telemetry_publish(std::uint64_t epoch, const c
     if (std::strcmp(key, "train-wrappers-v1.bin") &&
         std::strcmp(key, "operational-telemetry-vehicle_positions.json") &&
         std::strcmp(key, "operational-telemetry-train_footprints.json") &&
+        std::strcmp(key, "operational-telemetry-rail_waiting.json") &&
+        std::strcmp(key, "operational-telemetry-ticketing_status.json") &&
         std::strcmp(key, "native-telemetry-performance.json")) return 0;
     AcquireSRWLockShared(&lock);
     bool ok = live() && epoch == context.epoch && seed_ready &&
         tpf2::loader::shared_bus::publish(key, std::strlen(key), data, size);
+    ReleaseSRWLockShared(&lock);
+    return ok ? 1 : 0;
+}
+extern "C" int tpf2_loader_native_train_publish(std::uint64_t epoch, const char* data,
+    std::size_t size, Tpf2TrainReceipt* receipt)
+{
+    if (!receipt || !data || !size) return 0;
+    *receipt = {};
+    constexpr char key[] = "train-wrappers-v1.bin";
+    AcquireSRWLockShared(&lock);
+    const bool ok = live() && epoch == context.epoch && seed_ready &&
+        tpf2::loader::shared_bus::publish(key, sizeof(key) - 1, data, size, receipt);
     ReleaseSRWLockShared(&lock);
     return ok ? 1 : 0;
 }

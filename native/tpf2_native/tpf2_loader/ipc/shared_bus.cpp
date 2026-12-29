@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "shared_bus.h"
+#include "../../shared/native_telemetry_bridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -164,7 +165,8 @@ bool initialize() noexcept
     return true;
 }
 
-bool publish(const char* key, std::size_t key_size, const char* json, std::size_t json_size) noexcept
+bool publish(const char* key, std::size_t key_size, const char* json, std::size_t json_size,
+             Tpf2TrainReceipt* receipt) noexcept
 {
     if (key == nullptr || key_size == 0 || key_size >= 96 || json == nullptr ||
         json_size == 0 || json_size > kMaximumPayload || !initialize()) return false;
@@ -178,11 +180,16 @@ bool publish(const char* key, std::size_t key_size, const char* json, std::size_
     }
     if (channel == nullptr) {
         if (g_channels.size() >= kMaximumKeys) { ReleaseSRWLockExclusive(&g_lock); return false; }
-        auto created = std::make_unique<Channel>();
-        created->key.assign(key, key_size);
-        channel = created.get();
-        entry_index = g_channels.size();
-        g_channels.push_back(std::move(created));
+        try {
+            auto created = std::make_unique<Channel>();
+            created->key.assign(key, key_size);
+            channel = created.get();
+            entry_index = g_channels.size();
+            g_channels.push_back(std::move(created));
+        } catch (...) {
+            ReleaseSRWLockExclusive(&g_lock);
+            return false;
+        }
         begin_control_write();
         g_control->entry_count = static_cast<std::uint32_t>(g_channels.size());
         finish_control_write();
@@ -199,10 +206,12 @@ bool publish(const char* key, std::size_t key_size, const char* json, std::size_
     LARGE_INTEGER stamp{}; QueryPerformanceCounter(&stamp);
     channel->view->timestamp_qpc[target] = static_cast<std::uint64_t>(stamp.QuadPart);
     MemoryBarrier();
+    // Readers bracket both the flip and its receipt with the control seqlock.
+    begin_control_write();
     InterlockedExchange(&channel->view->active_buffer, target);
     InterlockedIncrement64(&channel->view->sequence[target]);
-    begin_control_write();
-    ++g_control->entries[entry_index].publish_count;
+    const auto count = ++g_control->entries[entry_index].publish_count;
+    if (receipt) *receipt = {g_control->process_id, channel->generation, count};
     finish_control_write();
     SetEvent(g_data_event);
     ReleaseSRWLockExclusive(&g_lock);

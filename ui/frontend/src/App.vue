@@ -34,6 +34,13 @@ import { locale, setLocale, t } from './i18n/index.js';
           </svg>
           <span>{{ t('navTimetable') }}</span>
         </RouterLink>
+        <RouterLink to="/ticketing" active-class="active">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 0 0 4v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 0 0-4V7z" />
+            <path d="M13 5v14" stroke-dasharray="2.5 2.5" />
+          </svg>
+          <span>{{ t('navTicketing') }}</span>
+        </RouterLink>
         <RouterLink to="/about" active-class="active">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="9" />
@@ -61,7 +68,9 @@ import { locale, setLocale, t } from './i18n/index.js';
             <button :class="{ active: locale === 'zh' }" @click="setLocale('zh')">中</button>
             <button :class="{ active: locale === 'en' }" @click="setLocale('en')">EN</button>
           </div>
-          <span class="header-tag">{{ t('readOnlyTag') }}</span>
+          <span class="header-tag" :class="{ interactive: $route.meta.interactive }">
+            {{ $route.meta.interactive ? t('interactiveTag') : t('readOnlyTag') }}
+          </span>
         </div>
       </header>
       <main id="frontend-content">
@@ -101,5 +110,11 @@ import { locale, setLocale, t } from './i18n/index.js';
 .lang-switch button.active {
   background: var(--accent, #0f766e);
   color: #fff;
+}
+
+.header-tag.interactive {
+  background: var(--accent-soft, #e6f4f2);
+  border-color: var(--accent-border, #9ad2cb);
+  color: var(--accent, #0f766e);
 }
 </style>

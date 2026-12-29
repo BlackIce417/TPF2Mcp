@@ -18,6 +18,7 @@ from tpf2_mcp.services.stop_control import StopControlService, STOP_CONTROL_TOOL
 from tpf2_mcp.mcp.movement_mcp import MovementService, MOVEMENT_TOOLS, MOVEMENT_TOOL_NAMES, MOVEMENT_WRITES
 from tpf2_mcp.mcp.demand_mcp import DemandService, DEMAND_TOOLS, DEMAND_TOOL_NAMES
 from tpf2_mcp.mcp.vehicle_management_mcp import VEHICLE_TOOLS, VEHICLE_TOOL_NAMES, VEHICLE_WRITES
+from tpf2_mcp.mcp.ticketing_mcp import TICKETING_TOOLS, TICKETING_TOOL_NAMES, TICKETING_WRITES, TicketingService
 from tpf2_mcp.services.vehicle_management import VehicleManagementService
 from tpf2_mcp.common.audit import write_audit, safe_arguments
 from tpf2_mcp.common import dispatch_log
@@ -59,6 +60,7 @@ _timetable_service = TimetableService(_loader_world_repository, _train_control_s
 _movement_service = MovementService()
 _demand_service = DemandService(_loader_world_repository)
 _vehicle_management_service = VehicleManagementService()
+_ticketing_service = TicketingService()
 
 
 _STATEFUL_TOOLS = {
@@ -79,6 +81,9 @@ _IDEMPOTENT_WRITES.update(MOVEMENT_WRITES)
 _STATEFUL_TOOLS.update(VEHICLE_WRITES)
 _DESTRUCTIVE_TOOLS.update(VEHICLE_WRITES)
 _IDEMPOTENT_WRITES.update(VEHICLE_WRITES)
+_STATEFUL_TOOLS.update(TICKETING_WRITES)
+_DESTRUCTIVE_TOOLS.update(TICKETING_WRITES)
+_IDEMPOTENT_WRITES.update(TICKETING_WRITES)
 
 
 def _tool_title(name: str) -> str:
@@ -119,7 +124,7 @@ _CURRENT_NATIVE_TOOL_NAMES = {
     "set_train_speed_limit",
     "cancel_train_speed_limit",
     "get_active_train_controls",
-} | WORLD_TOOL_NAMES | STOP_CONTROL_OPERATIONS.keys() | DEMAND_TOOL_NAMES | MOVEMENT_TOOL_NAMES | VEHICLE_TOOL_NAMES | TIMETABLE.keys()
+} | WORLD_TOOL_NAMES | STOP_CONTROL_OPERATIONS.keys() | DEMAND_TOOL_NAMES | MOVEMENT_TOOL_NAMES | VEHICLE_TOOL_NAMES | TIMETABLE.keys() | TICKETING_TOOL_NAMES
 
 
 
@@ -171,7 +176,7 @@ def _handle(message: dict[str, Any], bridge: BridgeClient | MockBridge) -> dict[
             ),
         }}
     if method == "tools/list":
-        listed_tools = [_RUNTIME_STATUS_TOOL, *_TRAIN_CONTROL_TOOLS, *WORLD_TOOL_DEFINITIONS, *STOP_CONTROL_TOOLS, *DEMAND_TOOLS, *MOVEMENT_TOOLS, *VEHICLE_TOOLS, *TIMETABLE_TOOLS, DISPATCH_RULES_TOOL]
+        listed_tools = [_RUNTIME_STATUS_TOOL, *_TRAIN_CONTROL_TOOLS, *WORLD_TOOL_DEFINITIONS, *STOP_CONTROL_TOOLS, *DEMAND_TOOLS, *MOVEMENT_TOOLS, *VEHICLE_TOOLS, *TIMETABLE_TOOLS, *TICKETING_TOOLS, DISPATCH_RULES_TOOL]
         return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": _standardize_tools(listed_tools)}}
     if method == "resources/list":
         if not isinstance(bridge, MockBridge):
@@ -198,6 +203,14 @@ def _handle(message: dict[str, Any], bridge: BridgeClient | MockBridge) -> dict[
             if name in TIMETABLE:
                 try:
                     value = _timetable_service.call(name, params.get('arguments', {}))
+                except ValueError as exc:
+                    return _error(-32602, str(exc), request_id)
+                except (OSError, KeyError, RuntimeError) as exc:
+                    return _error(-32001, str(exc), request_id)
+                return {"jsonrpc": "2.0", "id": request_id, "result": _tool_result(value)}
+            if name in TICKETING_TOOL_NAMES:
+                try:
+                    value = _ticketing_service.call(name, params.get('arguments', {}))
                 except ValueError as exc:
                     return _error(-32602, str(exc), request_id)
                 except (OSError, KeyError, RuntimeError) as exc:

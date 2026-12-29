@@ -42,6 +42,9 @@ enum Tpf2CommandOpcode : uint32_t
     TPF2_CMD_MOVE_TRAIN_ROUTE = 0x0502,
     TPF2_CMD_RELEASE_TRAIN_MOVEMENT = 0x0503,
     TPF2_CMD_GET_TRAIN_MOVEMENT = 0x0504,
+
+    TPF2_CMD_SET_TICKETING_CONFIG = 0x0601,
+    TPF2_CMD_GET_TICKETING_STATUS = 0x0602,
 };
 
 enum Tpf2CommandResult : uint32_t
@@ -181,6 +184,28 @@ struct Tpf2MoveTrainRoutePayload
     uint32_t edge_count;
     Tpf2DirectedTrackEdge edges[TPF2_MOVEMENT_ROUTE_CAPACITY];
 };
+
+#define TPF2_TICKETING_ALLOWLIST_CAPACITY 32u
+struct Tpf2TicketingOdPair
+{
+    uint32_t origin_group;
+    uint32_t dest_group;
+};
+
+struct Tpf2TicketingConfigPayload
+{
+    uint32_t mode;            // 0 = OFF, 1 = SHADOW, 2 = ACTIVE
+    uint32_t reset_stats;     // 0 = keep, 1 = reset stats & recent decisions
+    float max_cost_ratio;     // k >= 1.0 (default 1.10)
+    float max_cost_delta;     // delta_max >= 0.0 (default 300.0)
+    float mode_margin;        // epsilon > 0.0 (default 1.0)
+    int32_t safety_margin;    // S >= 0 (default 0)
+    int64_t pending_ttl_ms;   // sim milliseconds (default 600000)
+    uint32_t od_allowlist_count;
+    uint32_t line_allowlist_count;
+    Tpf2TicketingOdPair od_allowlist[TPF2_TICKETING_ALLOWLIST_CAPACITY];
+    uint32_t line_allowlist[TPF2_TICKETING_ALLOWLIST_CAPACITY];
+};
 #pragma pack(pop)
 
 static_assert(sizeof(Tpf2CommandSlot) == 32 + TPF2_COMMAND_PAYLOAD_CAPACITY,
@@ -193,3 +218,5 @@ static_assert(sizeof(Tpf2PathRulePayload) <= TPF2_COMMAND_PAYLOAD_CAPACITY,
 static_assert(sizeof(Tpf2MoveTrainDistancePayload) == 24);
 static_assert(sizeof(Tpf2MoveTrainRoutePayload) == 32 + 12 * TPF2_MOVEMENT_ROUTE_CAPACITY);
 static_assert(sizeof(Tpf2MoveTrainRoutePayload) <= TPF2_COMMAND_PAYLOAD_CAPACITY);
+static_assert(sizeof(Tpf2TicketingConfigPayload) == 40 + 8 * TPF2_TICKETING_ALLOWLIST_CAPACITY + 4 * TPF2_TICKETING_ALLOWLIST_CAPACITY);
+static_assert(sizeof(Tpf2TicketingConfigPayload) <= TPF2_COMMAND_PAYLOAD_CAPACITY);
