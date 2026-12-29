@@ -4,7 +4,7 @@
 
 A local MCP (Model Context Protocol) server and browser-based railway dispatch workbench for [Transport Fever 2](https://www.transportfever2.com/).
 
-The project consists of four components: an in-game Lua Mod, native shared-memory telemetry and control DLLs (`tpf2_loader.dll` / `tpf2_control.dll`), a Python MCP Server (Streamable HTTP / stdio), and a Vue 3 + FastAPI local dispatch UI (with built-in Chinese / English language switching). It exposes directed rail topology, 5 Hz native train telemetry, layered periodic timetable planning, real-time station dispatching, and rail fleet consist management to AI clients.
+The project consists of four components: an in-game Lua Mod, native shared-memory telemetry and control DLLs (`tpf2_loader.dll` / `tpf2_control.dll`), a Python MCP Server (Streamable HTTP / stdio), and a Vue 3 + FastAPI local dispatch UI (with built-in Chinese / English language switching). It exposes directed rail topology, 5 Hz native train telemetry, native passenger ticketing & dynamic overflow diversion, layered periodic timetable planning, real-time station dispatching, and rail fleet consist management to AI clients. See [CHANGELOG.md](CHANGELOG.md) for full release history.
 
 ---
 
@@ -46,6 +46,18 @@ Identifies shared corridors strictly from actual directed physical track edges (
 
 Reconstructs full closed round-trip cycles (`A → … → B → … → A`), preserving turnarounds, express passes, and per-trip path/dwell differences, with one-click replanning directly from the UI.
 
+### Passenger Ticketing & Dynamic Overflow Diversion
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/BlackIce417/TPF2Mcp/image-hosting/docs/images/ui-ticketing-spine.jpg" alt="Passenger Ticketing Bidirectional Corridor View" width="100%" />
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/BlackIce417/TPF2Mcp/image-hosting/docs/images/ui-ticketing-table.jpg" alt="Passenger Ticketing Sorted Waiting Table View" width="100%" />
+</p>
+
+Powered by a native B+ per-train, directed-segment seat ledger, this workspace tracks live waiting counts, onboard load factors, next-train remaining seats, and ETAs across every passenger rail line. Individual lines render as a bidirectional dual-track station spine (supporting asymmetric one-way skip stops and ring loops) with one-click switching to waiting-sorted tables, congested-only filtering, and cross-line corridor comparisons. Enabling **Auto Diversion** redirects overflow riders from full trains onto parallel passenger rail lines that have verified spare seats—while preventing overselling and never pushing rail riders onto cars or walking.
+
 ### In-Game Hub Scene
 
 <p align="center">
@@ -58,6 +70,7 @@ Reconstructs full closed round-trip cycles (`A → … → B → … → A`), pr
 
 - **5 Hz Native Telemetry over Double-Buffered Shared Memory**: High-frequency train positions, speeds, limits, passenger/freight loads, and forward route windows are sampled in C++ (`tpf2_control.dll`) inside the engine update callback and published via `tpf2_loader.dll` lock-free double-buffered shared memory. Tested on a 126-train, 2,200+ car save: ~13.5 ms/frame native collection, ~1 ms/step Lua overhead, and compact signal state snapshots (~60 KB every 5 steps).
 - **Versioned Zero-Parse Static Topology Cache**: Python checks shared-memory channel versions (`publish_count` / `generation`) and session IDs before reading; cache hits cost `< 1 ms` with zero JSON parsing, while save switches or track edits invalidate immediately.
+- **Native Passenger Ticketing & Dynamic Diversion (B+ Segment Ledger)**: Captures synchronized train capacity, onboard load, door state, and `O(1)` terminal waiting aggregates at the `Engine::Step` end-of-step barrier, tracking per-train directed-segment net seats and full `Pending → Waiting → Leaving → Released` reservation lifecycles. When enabled, isolated secondary pathfinding in `PathFactory` diverts overflow passengers onto parallel rail lines with verified spare capacity while preserving original paths on fallback and strictly preventing mode shifts to car or walking.
 - **Layered Periodic Timetabling & Live Station Dispatching**:
   - Enforces passenger priority over freight and speed-class layering (`350 > 310 > 250 > 200 > 160 > 140 > 120 km/h > Freight`), with `locked_plan_names` for multi-layer composition.
   - Station dispatchers execute timed holds, watchdog renewals, releases, speed smoothing, and automatic freight yielding while protecting manual player holds.
@@ -66,12 +79,12 @@ Reconstructs full closed round-trip cycles (`A → … → B → … → A`), pr
 
 ---
 
-## MCP Tools (56 Total)
+## MCP Tools (59 Total)
 
 Exposed via **Streamable HTTP** (`http://127.0.0.1:8766/mcp`, shared across multiple local clients) or **stdio**.
 
 <details>
-<summary>Expand all 56 MCP tools</summary>
+<summary>Expand all 59 MCP tools</summary>
 
 ### Rail Topology, World Catalog & Routes (13)
 
@@ -94,6 +107,14 @@ Exposed via **Streamable HTTP** (`http://127.0.0.1:8766/mcp`, shared across mult
 | `get_cargo_types` | Cargo type IDs, keys, and display names |
 | `get_line_demand` | Waiting/onboard passenger & freight volume, wait times, and OD stop pairs |
 | `get_station_waiting_state` | Per-line waiting passengers and cargo at a station |
+
+### Passenger Ticketing & Dynamic Diversion (3)
+
+| Tool | Description |
+| --- | --- |
+| `get_passenger_ticketing_status` | Live passenger ticketing telemetry, per-stop queues, next-train seats, ETAs, and reservation stats |
+| `get_passenger_ticketing_corridors` | Parallel corridor seat availability and diversion candidates across passenger rail lines |
+| `configure_passenger_ticketing` | Toggle ticketing mode (`off` / `shadow` / `active`), detour thresholds, or line/OD allowlists |
 
 ### Periodic Timetabling & Station Dispatching (9)
 
